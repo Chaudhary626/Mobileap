@@ -25,47 +25,29 @@ jobs:
           java-version: '17'
           cache: gradle
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          packages: 'platforms;android-34 build-tools;34.0.0 platform-tools'
-
-      - name: Accept Android SDK licenses
-        run: yes | sdkmanager --licenses
-
       - name: Make Gradle executable
         run: chmod +x ./gradlew
 
       - name: Show Gradle version
         run: ./gradlew --version
 
-      - name: Build project and generate APKs
-        run: ./gradlew test assembleDebug assembleRelease --stacktrace
+      - name: Run unit tests
+        run: ./gradlew test --stacktrace
 
-      - name: Verify generated APKs
+      - name: Build and assemble APKs
+        run: ./gradlew :app-agent:assembleDebug :app-agent:assembleRelease :app-controller:assembleDebug :app-controller:assembleRelease --stacktrace
+
+      - name: Collect generated APKs
         run: |
-          echo "Generated APK files:"
-          find . -type f -name "*.apk" -print
+          mkdir -p apks/agent apks/controller
+          find app-agent/build/outputs/apk/ -type f -name "*.apk" -exec cp -v {} apks/agent/ \;
+          find app-controller/build/outputs/apk/ -type f -name "*.apk" -exec cp -v {} apks/controller/ \;
+          echo "Collected APKs:"
+          ls -la apks/agent/ apks/controller/
 
-      - name: Upload Agent APKs
+      - name: Upload APKs Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-agent-apks
-          path: app-agent/build/outputs/apk/
-          if-no-files-found: warn
-
-      - name: Upload Controller APKs
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-controller-apks
-          path: app-controller/build/outputs/apk/
-          if-no-files-found: warn
-
-      - name: Upload Combined APKs
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-apks
-          path: |
-            app-agent/build/outputs/apk/
-            app-controller/build/outputs/apk/
-          if-no-files-found: warn
+          name: MobileApp-APKs
+          path: apks/
+          if-no-files-found: error
