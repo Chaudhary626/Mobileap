@@ -1,0 +1,2 @@
+-keep class com.personal.rc.crypto.** { *; }
+-keep class org.bouncycastle.** { *; }

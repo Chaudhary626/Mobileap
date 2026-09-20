@@ -1,0 +1,108 @@
+package com.personal.rc.protocol.model
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+sealed interface ProtocolMessage
+
+// ---------------------- PAIRING MESSAGES ----------------------
+
+@Serializable
+data class PairRequest(
+    val controllerEphemeralPubKey: String, // Base64
+    val controllerIdentityPubKey: String,  // Base64
+    val controllerNonce: String,           // Base64
+    val timestampMs: Long
+) : ProtocolMessage
+
+@Serializable
+data class PairResponse(
+    val agentEphemeralPubKey: String,      // Base64
+    val agentIdentityPubKey: String,       // Base64
+    val agentNonce: String,                // Base64
+    val agentSignature: String,            // Base64 (Sig_Id_A)
+    val timestampMs: Long
+) : ProtocolMessage
+
+@Serializable
+data class PairConfirm(
+    val controllerSignature: String        // Base64 (Sig_Id_C)
+) : ProtocolMessage
+
+@Serializable
+data class PairComplete(
+    val success: Boolean,
+    val message: String
+) : ProtocolMessage
+
+// ---------------------- AUTH & SESSION MESSAGES ----------------------
+
+@Serializable
+data class AuthHandshake(
+    val ephemeralPubKey: String,          // Base64
+    val staticEncrypted: String,           // Base64
+    val timestampMs: Long
+) : ProtocolMessage
+
+@Serializable
+data class HeartbeatPing(
+    val timestampMs: Long
+) : ProtocolMessage
+
+@Serializable
+data class HeartbeatPong(
+    val echoTimestampMs: Long
+) : ProtocolMessage
+
+// ---------------------- CONTROL COMMANDS ----------------------
+
+@Serializable
+data class ControlTap(
+    val xRatio: Float, // Normalized 0.0 .. 1.0
+    val yRatio: Float  // Normalized 0.0 .. 1.0
+) : ProtocolMessage
+
+@Serializable
+data class ControlSwipe(
+    val startXRatio: Float,
+    val startYRatio: Float,
+    val endXRatio: Float,
+    val endYRatio: Float,
+    val durationMs: Long
+) : ProtocolMessage
+
+@Serializable
+data class ControlKey(
+    val keyCode: Int // Android KeyEvent code
+) : ProtocolMessage
+
+@Serializable
+data class ControlText(
+    val text: String
+) : ProtocolMessage
+
+// ---------------------- SCREEN STREAMING ----------------------
+
+@Serializable
+data class ScreenConfig(
+    val width: Int,
+    val height: Int,
+    val dpi: Int,
+    val orientation: Int
+) : ProtocolMessage
+
+// ---------------------- EMERGENCY / KILL SWITCH ----------------------
+
+@Serializable
+data class KillRequest(
+    val controllerSignature: String, // Base64 signature of "KILL" + nonce + time
+    val sessionNonce: Long,
+    val timestampMs: Long,
+    val tier: Int // 1 = Soft/App Quarantine, 2 = Hard/Device Owner Reboot
+) : ProtocolMessage
+
+@Serializable
+data class SessionClose(
+    val reasonCode: Int,
+    val description: String
+) : ProtocolMessage
