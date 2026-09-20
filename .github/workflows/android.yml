@@ -46,48 +46,21 @@ jobs:
       - name: Build applications (assembleDebug)
         run: ./gradlew :app-agent:assembleDebug :app-controller:assembleDebug --stacktrace
 
-      - name: Build diagnostics and verification
+      - name: Verify generated APKs
         run: |
-          echo "=== PROJECTS ==="
-          ./gradlew projects
-
-          echo "=== ALL APK FILES ==="
+          echo "=== Generated APKs ==="
           find . -type f -name "*.apk" -print
 
-          echo "=== AGENT OUTPUTS ==="
-          find app-agent/build -maxdepth 6 -type f -print || true
+          test -f app-agent/build/outputs/apk/debug/app-agent-debug.apk
+          test -f app-controller/build/outputs/apk/debug/app-controller-debug.apk
 
-          echo "=== CONTROLLER OUTPUTS ==="
-          find app-controller/build -maxdepth 6 -type f -print || true
-
-          echo "=== VERIFYING APK EXISTENCE ==="
-          if [ ! -f "app-agent/build/outputs/apk/debug/app-agent-debug.apk" ]; then
-            echo "ERROR: app-agent-debug.apk is missing!"
-            exit 1
-          fi
-
-          if [ ! -f "app-controller/build/outputs/apk/debug/app-controller-debug.apk" ]; then
-            echo "ERROR: app-controller-debug.apk is missing!"
-            exit 1
-          fi
-
-          echo "SUCCESS: Both APKs physically exist."
-
-      - name: Collect generated APKs
-        run: |
-          mkdir -p apks
-          cp -v app-agent/build/outputs/apk/debug/app-agent-debug.apk apks/
-          cp -v app-controller/build/outputs/apk/debug/app-controller-debug.apk apks/
-          echo "=== Collected APK files in apks/ ==="
-          ls -lah apks/
+          echo "Both APKs verified successfully."
 
       - name: Upload APKs Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MobileApp-APKs
-          path: apks/
+          path: |
+            app-agent/build/outputs/apk/debug/app-agent-debug.apk
+            app-controller/build/outputs/apk/debug/app-controller-debug.apk
           if-no-files-found: error
-
-
-
-
