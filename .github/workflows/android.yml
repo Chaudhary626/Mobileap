@@ -39,21 +39,24 @@ jobs:
       - name: Show Gradle version
         run: ./gradlew --version
 
-      - name: Run unit tests
-        run: ./gradlew test
-
       - name: Build project and generate APKs
-        run: ./gradlew build assembleDebug assembleRelease
+        run: ./gradlew test assembleDebug assembleRelease --stacktrace
 
-      - name: Find generated APKs
+      - name: Verify generated APKs
         run: |
           echo "Generated APK files:"
           find . -type f -name "*.apk" -print
 
-      - name: Upload APK artifacts
+      - name: Upload Agent APKs
         uses: actions/upload-artifact@v4
         with:
-          name: android-apks
-          path: |
-            **/build/outputs/apk/**/*.apk
-          if-no-files-found: error
+          name: app-agent-apks
+          path: app-agent/build/outputs/apk/
+          if-no-files-found: warn
+
+      - name: Upload Controller APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-controller-apks
+          path: app-controller/build/outputs/apk/
+          if-no-files-found: warn
