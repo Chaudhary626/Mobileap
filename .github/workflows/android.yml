@@ -45,7 +45,7 @@ jobs:
 
       - name: Build and assemble APKs
         run: |
-          ./gradlew assemble --stacktrace
+          ./gradlew :app-agent:assembleDebug :app-controller:assembleDebug :app-agent:assembleRelease :app-controller:assembleRelease --stacktrace
           echo "=== All build artifacts ==="
           find . -type f \( -name "*.apk" -o -name "*.aar" \)
 
