@@ -47,16 +47,16 @@ jobs:
       - name: Collect generated APKs
         run: |
           mkdir -p apks
-          find . -name "*.apk" -not -path "*/apks/*" | while read -r apk; do
-            echo "Copying APK: $apk"
-            cp -v "$apk" apks/
-          done
-          echo "=== Collected APK files ==="
-          ls -lh apks/
+          find . -name "*.apk" -not -path "./apks/*" -exec cp -vf {} apks/ \;
+          echo "=== Collected APK files in apks/ ==="
+          ls -lah apks/
 
       - name: Upload APKs Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MobileApp-APKs
-          path: apks/
+          path: |
+            apks/*.apk
+            **/build/outputs/apk/**/*.apk
           if-no-files-found: error
+
