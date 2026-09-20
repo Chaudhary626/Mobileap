@@ -28,7 +28,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: 'platform-tools'
+          packages: 'platforms;android-34 build-tools;34.0.0 platform-tools'
 
       - name: Accept Android SDK licenses
         run: yes | sdkmanager --licenses
@@ -59,4 +59,13 @@ jobs:
         with:
           name: app-controller-apks
           path: app-controller/build/outputs/apk/
+          if-no-files-found: warn
+
+      - name: Upload Combined APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apks
+          path: |
+            app-agent/build/outputs/apk/
+            app-controller/build/outputs/apk/
           if-no-files-found: warn
