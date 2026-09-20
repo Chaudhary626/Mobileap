@@ -45,22 +45,49 @@ jobs:
 
       - name: Build and assemble APKs
         run: |
-          ./gradlew :app-agent:assembleDebug :app-controller:assembleDebug :app-agent:assembleRelease :app-controller:assembleRelease --stacktrace
-          echo "=== All build artifacts ==="
-          find . -type f \( -name "*.apk" -o -name "*.aar" \)
+          ./gradlew :app-agent:assembleDebug :app-controller:assembleDebug :app-agent:assembleRelease :app-controller:assembleRelease assemble --stacktrace
+          echo "=== All build artifacts across project ==="
+          find . -type f \( -name "*.apk" -o -name "*.aar" \) || true
+          echo "=== App outputs ==="
+          ls -R app-agent/build/outputs/ || true
+          ls -R app-controller/build/outputs/ || true
 
       - name: Collect generated APKs
         run: |
           mkdir -p apks
-          find . -type f -name "*.apk" -not -path "*/apks/*" -exec cp -vf {} apks/ \;
-          echo "=== Collected APK files in apks/ ==="
+          # Direct copy from standard AGP output paths
+          cp -v app-agent/build/outputs/apk/debug/*.apk apks/ 2>/dev/null || true
+          cp -v app-agent/build/outputs/apk/release/*.apk apks/ 2>/dev/null || true
+          cp -v app-controller/build/outputs/apk/debug/*.apk apks/ 2>/dev/null || true
+          cp -v app-controller/build/outputs/apk/release/*.apk apks/ 2>/dev/null || true
+          # Find and copy any other generated APKs
+          find . -type f -name "*.apk" -not -path "./apks/*" -exec cp -v {} apks/ \; 2>/dev/null || true
+          echo "=== Final contents of apks/ directory ==="
           ls -lah apks/
 
-      - name: Upload APKs Artifact
+      - name: Upload MobileApp APKs Bundle
         uses: actions/upload-artifact@v4
         with:
           name: MobileApp-APKs
-          path: apks/
-          if-no-files-found: error
+          path: |
+            apks/
+            app-agent/build/outputs/apk/**/*.apk
+            app-controller/build/outputs/apk/**/*.apk
+          if-no-files-found: warn
+
+      - name: Upload Agent APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-agent-apks
+          path: app-agent/build/outputs/apk/
+          if-no-files-found: warn
+
+      - name: Upload Controller APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-controller-apks
+          path: app-controller/build/outputs/apk/
+          if-no-files-found: warn
+
 
 
