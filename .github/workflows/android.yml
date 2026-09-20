@@ -39,18 +39,24 @@ jobs:
         run: ./gradlew test --stacktrace
 
       - name: Build and assemble APKs
-        run: ./gradlew assembleDebug assembleRelease --stacktrace
+        run: |
+          ./gradlew :app-agent:assembleDebug :app-agent:assembleRelease :app-controller:assembleDebug :app-controller:assembleRelease --stacktrace
+          echo "=== All build artifacts ==="
+          find . -name "*.apk" -o -name "*.aar"
 
       - name: Collect generated APKs
         run: |
           mkdir -p apks
-          find . -type f -name "*.apk" -not -path "*/apks/*" -exec cp -v {} apks/ \;
-          echo "Collected APK files in apks/:"
-          ls -la apks/
+          find . -name "*.apk" -not -path "*/apks/*" | while read -r apk; do
+            echo "Copying APK: $apk"
+            cp -v "$apk" apks/
+          done
+          echo "=== Collected APK files ==="
+          ls -lh apks/
 
       - name: Upload APKs Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MobileApp-APKs
-          path: apks/*.apk
+          path: apks/
           if-no-files-found: error
