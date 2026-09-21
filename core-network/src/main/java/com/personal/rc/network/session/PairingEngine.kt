@@ -1,6 +1,7 @@
 package com.personal.rc.network.session
 
 import android.util.Base64
+import android.util.Log
 import com.personal.rc.crypto.ec.Ed25519Signer
 import com.personal.rc.crypto.ec.X25519Agreement
 import com.personal.rc.crypto.model.KeyPairData
@@ -48,8 +49,10 @@ class AgentPairingCoordinator(
         val output = socket.getOutputStream()
 
         try {
+            Log.d("PairingEngine", "Agent: Starting pairing handshake, waiting for PAIR_REQUEST...")
             // 1. Read PAIR_REQUEST from Controller
             val requestHeader = readHeader(input)
+            Log.d("PairingEngine", "Agent: Received header category=${requestHeader.category}, type=${requestHeader.type}")
             if (requestHeader.category != FrameConstants.CATEGORY_PAIRING || requestHeader.type != FrameConstants.TYPE_PAIR_REQUEST) {
                 throw SecurityException("Expected PAIR_REQUEST frame")
             }
@@ -68,6 +71,7 @@ class AgentPairingCoordinator(
             // 3. Compute Shared ECDH Secret & SAS Code
             val sharedSecret = X25519Agreement.calculateSharedSecret(agentEphemeral.privateKey, controllerEphPub)
             val sasCode = NoiseHandshakeEngine.computeSasCode(sharedSecret, controllerNonce, agentNonce)
+            Log.d("PairingEngine", "Agent: Computed SAS code: $sasCode")
 
             // 4. Sign transcript with Agent Identity Key
             val transcript = NoiseHandshakeEngine.createPairingTranscript(
@@ -87,9 +91,11 @@ class AgentPairingCoordinator(
                 timestampMs = System.currentTimeMillis()
             )
             sendFrame(output, FrameConstants.CATEGORY_PAIRING, FrameConstants.TYPE_PAIR_RESPONSE, json.encodeToString(pairResponse).toByteArray())
+            Log.d("PairingEngine", "Agent: Sent PAIR_RESPONSE, awaiting SAS confirmation from user...")
 
             // 6. Request local physical user confirmation of SAS code
             val userConfirmed = onSasGenerated(sasCode)
+            Log.d("PairingEngine", "Agent: User SAS confirmation result = $userConfirmed")
             if (!userConfirmed) {
                 SecurityAuditLogger.log(
                     SecurityEvent(
@@ -102,6 +108,7 @@ class AgentPairingCoordinator(
             }
 
             // 7. Read PAIR_CONFIRM from Controller
+            Log.d("PairingEngine", "Agent: Reading PAIR_CONFIRM from Controller...")
             val confirmHeader = readHeader(input)
             val confirmPayload = readPayload(input, confirmHeader.payloadLength)
             val pairConfirm = json.decodeFromString<PairConfirm>(String(confirmPayload, Charsets.UTF_8))
@@ -115,12 +122,14 @@ class AgentPairingCoordinator(
                 nonceRemote = agentNonce
             )
             val isValid = Ed25519Signer.verify(controllerIdPub, controllerTranscript, controllerSig)
+            Log.d("PairingEngine", "Agent: Controller signature verified = $isValid")
             if (!isValid) {
                 throw SecurityException("Controller pairing signature verification failed")
             }
 
             // 9. Pin Controller Public Key to Secure Storage
             trustStore.pinPeer(controllerIdPub, "PairedController")
+            Log.d("PairingEngine", "Agent: Pinned Controller identity key.")
             SecurityAuditLogger.log(
                 SecurityEvent(
                     eventType = SecurityEventType.PAIRING_SUCCESS,
@@ -133,8 +142,10 @@ class AgentPairingCoordinator(
             // 10. Send PAIR_COMPLETE
             val complete = PairComplete(success = true, message = "Pairing successful")
             sendFrame(output, FrameConstants.CATEGORY_PAIRING, FrameConstants.TYPE_PAIR_COMPLETE, json.encodeToString(complete).toByteArray())
+            Log.d("PairingEngine", "Agent: Sent PAIR_COMPLETE. Pairing finished successfully!")
             true
         } catch (e: Exception) {
+            Log.e("PairingEngine", "Agent: Pairing failed with exception: ${e.message}", e)
             SecurityAuditLogger.log(
                 SecurityEvent(
                     eventType = SecurityEventType.PAIRING_FAILURE,
@@ -197,6 +208,7 @@ class ControllerPairingCoordinator(
         val output = socket.getOutputStream()
 
         try {
+            Log.d("PairingEngine", "Controller: Starting pairing handshake, generating ephemeral keys...")
             val controllerEphemeral = X25519Agreement.generateKeyPair()
             val controllerIdentity = trustStore.getOrCreateLocalIdentity()
             val controllerNonce = ByteArray(16).apply { SecureRandom().nextBytes(this) }
@@ -209,6 +221,7 @@ class ControllerPairingCoordinator(
                 timestampMs = System.currentTimeMillis()
             )
             sendFrame(output, FrameConstants.CATEGORY_PAIRING, FrameConstants.TYPE_PAIR_REQUEST, json.encodeToString(pairRequest).toByteArray())
+            Log.d("PairingEngine", "Controller: Sent PAIR_REQUEST, reading PAIR_RESPONSE...")
 
             // 2. Read PAIR_RESPONSE from Agent
             val responseHeader = readHeader(input)
@@ -228,6 +241,7 @@ class ControllerPairingCoordinator(
                 nonceRemote = controllerNonce
             )
             val isAgentSigValid = Ed25519Signer.verify(agentIdPub, agentTranscript, agentSig)
+            Log.d("PairingEngine", "Controller: Agent signature verified = $isAgentSigValid")
             if (!isAgentSigValid) {
                 throw SecurityException("Agent signature verification failed")
             }
@@ -235,9 +249,11 @@ class ControllerPairingCoordinator(
             // 4. Compute Shared ECDH Secret & SAS Code
             val sharedSecret = X25519Agreement.calculateSharedSecret(controllerEphemeral.privateKey, agentEphPub)
             val sasCode = NoiseHandshakeEngine.computeSasCode(sharedSecret, controllerNonce, agentNonce)
+            Log.d("PairingEngine", "Controller: Computed SAS code: $sasCode")
 
             // 5. Present SAS code to user for confirmation
             val userConfirmed = onSasGenerated(sasCode)
+            Log.d("PairingEngine", "Controller: User SAS confirmation result = $userConfirmed")
             if (!userConfirmed) {
                 return@withContext false
             }
@@ -256,19 +272,23 @@ class ControllerPairingCoordinator(
                 controllerSignature = Base64.encodeToString(controllerSig, Base64.NO_WRAP)
             )
             sendFrame(output, FrameConstants.CATEGORY_PAIRING, FrameConstants.TYPE_PAIR_CONFIRM, json.encodeToString(pairConfirm).toByteArray())
+            Log.d("PairingEngine", "Controller: Sent PAIR_CONFIRM, reading PAIR_COMPLETE...")
 
             // 8. Read PAIR_COMPLETE
             val completeHeader = readHeader(input)
             val completePayload = readPayload(input, completeHeader.payloadLength)
             val pairComplete = json.decodeFromString<PairComplete>(String(completePayload, Charsets.UTF_8))
+            Log.d("PairingEngine", "Controller: Received PAIR_COMPLETE success=${pairComplete.success}")
 
             if (pairComplete.success) {
                 trustStore.pinPeer(agentIdPub, "PairedAgent")
+                Log.d("PairingEngine", "Controller: Pinned Agent identity key. Pairing finished successfully!")
                 true
             } else {
                 false
             }
         } catch (e: Exception) {
+            Log.e("PairingEngine", "Controller: Pairing failed with exception: ${e.message}", e)
             false
         }
     }

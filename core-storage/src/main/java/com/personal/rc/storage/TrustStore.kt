@@ -5,9 +5,12 @@ import android.content.SharedPreferences
 import android.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
-import com.personal.rc.crypto.ec.X25519Agreement
+import com.personal.rc.crypto.ec.Ed25519Signer
 import com.personal.rc.crypto.keystore.AndroidKeyStoreManager
 import com.personal.rc.crypto.model.KeyPairData
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.security.MessageDigest
 
 /**
@@ -19,9 +22,9 @@ class TrustStore(
 ) {
     companion object {
         private const val PREFS_FILE = "rc_secure_trust_store"
-        private const val KEY_LOCAL_PUB = "local_identity_pub"
-        private const val KEY_LOCAL_PRIV = "local_identity_priv"
-        private const val KEY_PEER_PUB = "pinned_peer_pub"
+        private const val KEY_LOCAL_PUB = "local_ed25519_pub"
+        private const val KEY_LOCAL_PRIV = "local_ed25519_priv"
+        private const val KEY_PEER_PUB = "pinned_ed25519_peer_pub"
         private const val KEY_PEER_NAME = "pinned_peer_name"
         private const val KEY_PAIRED_TIME = "paired_timestamp_ms"
     }
@@ -40,6 +43,9 @@ class TrustStore(
         )
     }
 
+    private val _isPairedFlow = MutableStateFlow(isPaired())
+    val isPairedFlow: StateFlow<Boolean> = _isPairedFlow.asStateFlow()
+
     /**
      * Gets existing local identity or generates and securely saves a new one.
      */
@@ -50,7 +56,7 @@ class TrustStore(
             return existing
         }
 
-        val freshKeyPair = X25519Agreement.generateKeyPair()
+        val freshKeyPair = Ed25519Signer.generateKeyPair()
         saveLocalIdentity(freshKeyPair)
         return freshKeyPair
     }
@@ -80,6 +86,7 @@ class TrustStore(
             .putString(KEY_PEER_NAME, peerName)
             .putLong(KEY_PAIRED_TIME, System.currentTimeMillis())
             .apply()
+        _isPairedFlow.value = true
     }
 
     @Synchronized
@@ -111,6 +118,7 @@ class TrustStore(
             .remove(KEY_PEER_NAME)
             .remove(KEY_PAIRED_TIME)
             .apply()
+        _isPairedFlow.value = false
     }
 
     /**
@@ -120,5 +128,6 @@ class TrustStore(
     fun wipeAll() {
         sharedPreferences.edit().clear().apply()
         keyStoreManager.wipeAllAppKeys()
+        _isPairedFlow.value = false
     }
 }

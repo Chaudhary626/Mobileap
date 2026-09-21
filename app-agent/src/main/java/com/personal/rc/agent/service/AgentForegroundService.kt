@@ -69,10 +69,16 @@ class AgentForegroundService : Service() {
     }
 
     private fun startAgent() {
-        if (trustStore.isPaired()) {
-            _serviceState.value = AgentServiceState.READY_PAIRED
-        } else {
-            _serviceState.value = AgentServiceState.PAIRING_MODE
+        serviceScope.launch {
+            trustStore.isPairedFlow.collect { paired ->
+                if (paired) {
+                    if (_serviceState.value != AgentServiceState.SESSION_ACTIVE) {
+                        _serviceState.value = AgentServiceState.READY_PAIRED
+                    }
+                } else {
+                    _serviceState.value = AgentServiceState.PAIRING_MODE
+                }
+            }
         }
 
         // Start NSD advertisement

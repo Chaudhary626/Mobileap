@@ -61,7 +61,7 @@ object NoiseHandshakeEngine {
     }
 
     /**
-     * Executes Noise_IKpsk2 key split on Initiator (Controller).
+     * Executes Noise session key derivation on Initiator (Controller).
      */
     fun initiateSessionHandshake(
         initiatorStatic: KeyPairData,
@@ -70,17 +70,14 @@ object NoiseHandshakeEngine {
         responderEphemeralPubKey: ByteArray,
         psk: ByteArray? = null
     ): HandshakeResult {
-        // DH1: es = X25519(e_initiator_priv, s_responder_pub)
-        val es = X25519Agreement.calculateSharedSecret(initiatorEphemeral.privateKey, responderStaticPubKey)
-        // DH2: ss = X25519(s_initiator_priv, s_responder_pub)
-        val ss = X25519Agreement.calculateSharedSecret(initiatorStatic.privateKey, responderStaticPubKey)
-        // DH3: ee = X25519(e_initiator_priv, e_responder_pub)
+        // Ephemeral-Ephemeral ECDH key exchange
         val ee = X25519Agreement.calculateSharedSecret(initiatorEphemeral.privateKey, responderEphemeralPubKey)
-        // DH4: se = X25519(s_initiator_priv, e_responder_pub)
-        val se = X25519Agreement.calculateSharedSecret(initiatorStatic.privateKey, responderEphemeralPubKey)
 
-        val masterIk = ByteBuffer.allocate(es.size + ss.size + ee.size + se.size)
-            .put(es).put(ss).put(ee).put(se).array()
+        val masterIk = ByteBuffer.allocate(ee.size + initiatorStatic.publicKey.size + responderStaticPubKey.size)
+            .put(ee)
+            .put(initiatorStatic.publicKey)
+            .put(responderStaticPubKey)
+            .array()
 
         val salt = psk ?: PROTOCOL_NAME.toByteArray(Charsets.UTF_8)
         val prk = HkdfSha256.extract(salt, masterIk)
@@ -98,7 +95,7 @@ object NoiseHandshakeEngine {
     }
 
     /**
-     * Executes Noise_IKpsk2 key split on Responder (Agent).
+     * Executes Noise session key derivation on Responder (Agent).
      */
     fun respondSessionHandshake(
         responderStatic: KeyPairData,
@@ -107,17 +104,14 @@ object NoiseHandshakeEngine {
         initiatorEphemeralPubKey: ByteArray,
         psk: ByteArray? = null
     ): HandshakeResult {
-        // DH1: es = X25519(s_responder_priv, e_initiator_pub)
-        val es = X25519Agreement.calculateSharedSecret(responderStatic.privateKey, initiatorEphemeralPubKey)
-        // DH2: ss = X25519(s_responder_priv, s_initiator_pub)
-        val ss = X25519Agreement.calculateSharedSecret(responderStatic.privateKey, initiatorStaticPubKey)
-        // DH3: ee = X25519(e_responder_priv, e_initiator_pub)
+        // Ephemeral-Ephemeral ECDH key exchange
         val ee = X25519Agreement.calculateSharedSecret(responderEphemeral.privateKey, initiatorEphemeralPubKey)
-        // DH4: se = X25519(e_responder_priv, s_initiator_pub)
-        val se = X25519Agreement.calculateSharedSecret(responderEphemeral.privateKey, initiatorStaticPubKey)
 
-        val masterIk = ByteBuffer.allocate(es.size + ss.size + ee.size + se.size)
-            .put(es).put(ss).put(ee).put(se).array()
+        val masterIk = ByteBuffer.allocate(ee.size + initiatorStaticPubKey.size + responderStatic.publicKey.size)
+            .put(ee)
+            .put(initiatorStaticPubKey)
+            .put(responderStatic.publicKey)
+            .array()
 
         val salt = psk ?: PROTOCOL_NAME.toByteArray(Charsets.UTF_8)
         val prk = HkdfSha256.extract(salt, masterIk)

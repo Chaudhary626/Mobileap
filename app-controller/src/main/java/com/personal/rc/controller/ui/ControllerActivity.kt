@@ -71,7 +71,7 @@ fun ControllerScreen(sessionCoordinator: ControllerSessionCoordinator) {
     val state by sessionCoordinator.controllerState.collectAsState()
     val agent by sessionCoordinator.discoveredAgent.collectAsState()
     val activeSasCode by sessionCoordinator.activeSasCode.collectAsState()
-    val isPaired = sessionCoordinator.trustStore.isPaired()
+    val isPaired by sessionCoordinator.trustStore.isPairedFlow.collectAsState()
 
     var showKillDialog by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -126,7 +126,7 @@ fun ControllerScreen(sessionCoordinator: ControllerSessionCoordinator) {
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = if (isPaired) "Trust: Paired with Agent (${sessionCoordinator.trustStore.getPinnedPeerName()})" else "Trust: Not Paired",
+                        text = if (isPaired) "Trust: Paired with Agent (${sessionCoordinator.trustStore.getPinnedPeerName() ?: "PairedAgent"})" else "Trust: Not Paired",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium
                     )

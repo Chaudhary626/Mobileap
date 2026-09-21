@@ -81,7 +81,7 @@ fun AgentScreen(
 ) {
     val serviceState by AgentForegroundService.serviceState.collectAsState()
     val activeSasCode by AgentForegroundService.activeSasCode.collectAsState()
-    var isPaired by remember { mutableStateOf(trustStore.isPaired()) }
+    val isPaired by trustStore.isPairedFlow.collectAsState()
 
     Column(
         modifier = Modifier
@@ -154,7 +154,6 @@ fun AgentScreen(
                 confirmButton = {
                     Button(onClick = {
                         AgentForegroundService.confirmSas(true)
-                        isPaired = trustStore.isPaired()
                     }) {
                         Text("Confirm Match")
                     }
@@ -172,7 +171,6 @@ fun AgentScreen(
                 Button(
                     onClick = {
                         onUnpair()
-                        isPaired = false
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     modifier = Modifier.fillMaxWidth()
