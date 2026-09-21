@@ -27,7 +27,16 @@ class TrustStore(
         private const val KEY_PEER_PUB = "pinned_ed25519_peer_pub"
         private const val KEY_PEER_NAME = "pinned_peer_name"
         private const val KEY_PAIRED_TIME = "paired_timestamp_ms"
+
+        private val _isPairedFlow = MutableStateFlow(false)
+        val isPairedFlow: StateFlow<Boolean> = _isPairedFlow.asStateFlow()
+
+        private val _pinnedPeerNameFlow = MutableStateFlow<String?>(null)
+        val pinnedPeerNameFlow: StateFlow<String?> = _pinnedPeerNameFlow.asStateFlow()
     }
+
+    val isPairedFlow: StateFlow<Boolean> get() = Companion.isPairedFlow
+    val pinnedPeerNameFlow: StateFlow<String?> get() = Companion.pinnedPeerNameFlow
 
     private val sharedPreferences: SharedPreferences by lazy {
         val masterKey = MasterKey.Builder(context, AndroidKeyStoreManager.MASTER_KEY_ALIAS)
@@ -43,8 +52,17 @@ class TrustStore(
         )
     }
 
-    private val _isPairedFlow = MutableStateFlow(isPaired())
-    val isPairedFlow: StateFlow<Boolean> = _isPairedFlow.asStateFlow()
+    init {
+        syncFlows()
+    }
+
+    @Synchronized
+    fun syncFlows() {
+        try {
+            _isPairedFlow.value = isPaired()
+            _pinnedPeerNameFlow.value = getPinnedPeerName()
+        } catch (_: Exception) {}
+    }
 
     /**
      * Gets existing local identity or generates and securely saves a new one.
@@ -87,6 +105,7 @@ class TrustStore(
             .putLong(KEY_PAIRED_TIME, System.currentTimeMillis())
             .apply()
         _isPairedFlow.value = true
+        _pinnedPeerNameFlow.value = peerName
     }
 
     @Synchronized
@@ -119,6 +138,7 @@ class TrustStore(
             .remove(KEY_PAIRED_TIME)
             .apply()
         _isPairedFlow.value = false
+        _pinnedPeerNameFlow.value = null
     }
 
     /**
@@ -129,5 +149,6 @@ class TrustStore(
         sharedPreferences.edit().clear().apply()
         keyStoreManager.wipeAllAppKeys()
         _isPairedFlow.value = false
+        _pinnedPeerNameFlow.value = null
     }
 }

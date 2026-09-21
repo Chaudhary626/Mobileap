@@ -59,6 +59,11 @@ class ControllerActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        sessionCoordinator.trustStore.syncFlows()
+    }
+
     override fun onDestroy() {
         sessionCoordinator.stopDiscovery()
         sessionCoordinator.disconnectSession()
@@ -72,6 +77,7 @@ fun ControllerScreen(sessionCoordinator: ControllerSessionCoordinator) {
     val agent by sessionCoordinator.discoveredAgent.collectAsState()
     val activeSasCode by sessionCoordinator.activeSasCode.collectAsState()
     val isPaired by sessionCoordinator.trustStore.isPairedFlow.collectAsState()
+    val pinnedPeerName by sessionCoordinator.trustStore.pinnedPeerNameFlow.collectAsState()
 
     var showKillDialog by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -126,7 +132,7 @@ fun ControllerScreen(sessionCoordinator: ControllerSessionCoordinator) {
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = if (isPaired) "Trust: Paired with Agent (${sessionCoordinator.trustStore.getPinnedPeerName() ?: "PairedAgent"})" else "Trust: Not Paired",
+                        text = if (isPaired) "Trust: Paired with Agent (${pinnedPeerName ?: "PairedAgent"})" else "Trust: Not Paired",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium
                     )

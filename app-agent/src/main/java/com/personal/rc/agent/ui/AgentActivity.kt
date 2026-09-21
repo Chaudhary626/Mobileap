@@ -72,6 +72,11 @@ class AgentActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onResume() {
+        super.onResume()
+        trustStore.syncFlows()
+    }
 }
 
 @Composable
@@ -82,6 +87,7 @@ fun AgentScreen(
     val serviceState by AgentForegroundService.serviceState.collectAsState()
     val activeSasCode by AgentForegroundService.activeSasCode.collectAsState()
     val isPaired by trustStore.isPairedFlow.collectAsState()
+    val pinnedPeerName by trustStore.pinnedPeerNameFlow.collectAsState()
 
     Column(
         modifier = Modifier
@@ -121,13 +127,25 @@ fun AgentScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Status: ${serviceState.name}",
+                        text = when (serviceState) {
+                            AgentServiceState.SESSION_ACTIVE -> "Status: SESSION_CONNECTED"
+                            AgentServiceState.READY_PAIRED -> "Status: PAIRED / READY"
+                            AgentServiceState.PAIRING_MODE -> "Status: PAIRING_MODE"
+                            AgentServiceState.STOPPED -> "Status: STOPPED"
+                        },
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 18.sp
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = if (isPaired) "Device Paired: ${trustStore.getPinnedPeerName() ?: "Unknown"}" else "Device Not Paired (Awaiting Controller)",
+                        text = when {
+                            serviceState == AgentServiceState.SESSION_ACTIVE ->
+                                "Device: Controller trusted (${pinnedPeerName ?: "PairedController"}) - Session Connected"
+                            isPaired ->
+                                "Device: Controller trusted (${pinnedPeerName ?: "PairedController"}) - Awaiting Connection"
+                            else ->
+                                "Device: Not Paired (Awaiting Controller)"
+                        },
                         fontSize = 14.sp
                     )
                 }

@@ -102,11 +102,11 @@ class AgentForegroundService : Service() {
                 }
             } else {
                 // Execute secure session flow
-                _serviceState.value = AgentServiceState.SESSION_ACTIVE
                 val session = AuthenticatedSessionManager(clientSocket, trustStore)
                 try {
                     val authSuccess = session.respondAgentSession()
                     if (authSuccess) {
+                        _serviceState.value = AgentServiceState.SESSION_ACTIVE
                         while (true) {
                             val (header, payload) = session.readMessage()
                             // Command processing will be expanded in later phases
@@ -115,7 +115,7 @@ class AgentForegroundService : Service() {
                 } catch (e: Exception) {
                     session.close()
                 } finally {
-                    _serviceState.value = AgentServiceState.READY_PAIRED
+                    _serviceState.value = if (trustStore.isPaired()) AgentServiceState.READY_PAIRED else AgentServiceState.PAIRING_MODE
                 }
             }
         }
