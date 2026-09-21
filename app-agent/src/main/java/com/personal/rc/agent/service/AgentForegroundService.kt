@@ -13,6 +13,7 @@ import com.personal.rc.network.discovery.NsdAdvertiser
 import com.personal.rc.network.session.AgentPairingCoordinator
 import com.personal.rc.network.session.AuthenticatedSessionManager
 import com.personal.rc.network.socket.SecureTcpServer
+import com.personal.rc.protocol.frame.FrameConstants
 import com.personal.rc.storage.TrustStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,6 +21,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 enum class AgentServiceState {
@@ -101,20 +103,63 @@ class AgentForegroundService : Service() {
                     _serviceState.value = AgentServiceState.READY_PAIRED
                 }
             } else {
+                // Enforce strict 1-to-1 active session limit
+                if (_serviceState.value == AgentServiceState.SESSION_ACTIVE) {
+                    android.util.Log.w("AgentService", "Rejecting incoming connection: another session is already active.")
+                    try { clientSocket.close() } catch (_: Exception) {}
+                    return@start
+                }
+
                 // Execute secure session flow
                 val session = AuthenticatedSessionManager(clientSocket, trustStore)
+                var watchdogJob: kotlinx.coroutines.Job? = null
                 try {
                     val authSuccess = session.respondAgentSession()
                     if (authSuccess) {
                         _serviceState.value = AgentServiceState.SESSION_ACTIVE
-                        while (true) {
+
+                        // Launch Heartbeat / Liveness watchdog
+                        watchdogJob = serviceScope.launch {
+                            while (isActive && session.isEstablished) {
+                                kotlinx.coroutines.delay(AuthenticatedSessionManager.HEARTBEAT_INTERVAL_MS)
+                                if (session.isLivenessExpired(AuthenticatedSessionManager.HEARTBEAT_TIMEOUT_MS)) {
+                                    android.util.Log.w("AgentService", "Session liveness expired! Closing session.")
+                                    session.close("Heartbeat timeout")
+                                    break
+                                }
+                            }
+                        }
+
+                        while (session.isEstablished) {
                             val (header, payload) = session.readMessage()
-                            // Command processing will be expanded in later phases
+                            when (header.category) {
+                                FrameConstants.CATEGORY_HEARTBEAT -> {
+                                    if (header.type == FrameConstants.TYPE_HEARTBEAT_PING) {
+                                        val jsonStr = String(payload, Charsets.UTF_8)
+                                        val ping = kotlinx.serialization.json.Json.decodeFromString<com.personal.rc.protocol.model.HeartbeatPing>(jsonStr)
+                                        session.sendHeartbeatPong(ping.timestampMs)
+                                    }
+                                }
+                                FrameConstants.CATEGORY_AUTH -> {
+                                    if (header.type == FrameConstants.TYPE_REKEY_REQUEST) {
+                                        val jsonStr = String(payload, Charsets.UTF_8)
+                                        val rekeyReq = kotlinx.serialization.json.Json.decodeFromString<com.personal.rc.protocol.model.RekeyRequest>(jsonStr)
+                                        session.handleRekeyRequest(rekeyReq)
+                                    }
+                                }
+                                FrameConstants.CATEGORY_CLOSE -> {
+                                    android.util.Log.i("AgentService", "Received SessionClose message. Closing session.")
+                                    break
+                                }
+                            }
                         }
                     }
                 } catch (e: Exception) {
-                    session.close()
+                    android.util.Log.e("AgentService", "Session error: ${e.message}", e)
+                    session.close("Session exception: ${e.message}")
                 } finally {
+                    watchdogJob?.cancel()
+                    session.close("Session loop ended")
                     _serviceState.value = if (trustStore.isPaired()) AgentServiceState.READY_PAIRED else AgentServiceState.PAIRING_MODE
                 }
             }

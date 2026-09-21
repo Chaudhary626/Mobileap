@@ -33,8 +33,6 @@ class NoiseCipherState(
      */
     @Synchronized
     fun encrypt(associatedData: ByteArray?, plaintext: ByteArray): Pair<Long, ByteArray> {
-        checkRekeyNeeded()
-
         val seq = sequenceNumber.getAndIncrement()
         val nonce = formatNonce(seq)
         val ciphertextWithTag = cipherEngine.encrypt(key, nonce, associatedData, plaintext)
@@ -53,22 +51,34 @@ class NoiseCipherState(
     }
 
     /**
-     * Derives a fresh symmetric key and resets the rekey counter.
+     * Replaces the current symmetric key with a newly negotiated key and resets sequence state.
+     */
+    @Synchronized
+    fun rekeyWithKey(newKey: ByteArray) {
+        require(newKey.size == CryptoConstants.KEY_SIZE_BYTES) { "Invalid new key size: ${newKey.size}" }
+        Arrays.fill(key, 0.toByte())
+        key = newKey.copyOf()
+        sequenceNumber.set(0L)
+        lastRekeyTime = System.currentTimeMillis()
+        messagesSinceRekey = 0L
+    }
+
+    /**
+     * Derives a fresh symmetric key via HKDF ratchet and resets sequence state.
      */
     @Synchronized
     fun rekey() {
         val newKey = HkdfSha256.expand(key, "REKEY_RATCHET".toByteArray(Charsets.UTF_8), CryptoConstants.KEY_SIZE_BYTES)
         Arrays.fill(key, 0.toByte())
         key = newKey
+        sequenceNumber.set(0L)
         lastRekeyTime = System.currentTimeMillis()
         messagesSinceRekey = 0L
     }
 
-    private fun checkRekeyNeeded() {
+    fun isRekeyNeeded(): Boolean {
         val timeElapsed = System.currentTimeMillis() - lastRekeyTime
-        if (messagesSinceRekey >= CryptoConstants.REKEY_PACKET_THRESHOLD || timeElapsed >= CryptoConstants.REKEY_TIME_THRESHOLD_MS) {
-            rekey()
-        }
+        return messagesSinceRekey >= CryptoConstants.REKEY_PACKET_THRESHOLD || timeElapsed >= CryptoConstants.REKEY_TIME_THRESHOLD_MS
     }
 
     private fun formatNonce(seq: Long): ByteArray {

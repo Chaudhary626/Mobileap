@@ -328,4 +328,81 @@ class ProtocolUnitTest {
         )
         MessageValidator.validateKillRequest(noSigKill)
     }
+
+    @Test
+    fun testMessageAuthorizerAllowedCategories() {
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_PAIRING, FrameConstants.TYPE_PAIR_REQUEST)
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_AUTH, FrameConstants.TYPE_AUTH_HANDSHAKE_INIT)
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_HEARTBEAT, FrameConstants.TYPE_HEARTBEAT_PING)
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SYSTEM, 1)
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_KILL, FrameConstants.TYPE_KILL_REQUEST)
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_CLOSE, FrameConstants.TYPE_SESSION_CLOSE)
+    }
+
+    @Test(expected = SecurityException::class)
+    fun testMessageAuthorizerRejectsControlCategoryInPhase2() {
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_CONTROL, FrameConstants.TYPE_CONTROL_TAP)
+    }
+
+    @Test(expected = SecurityException::class)
+    fun testMessageAuthorizerRejectsScreenCategoryInPhase2() {
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_SCREEN_FRAME)
+    }
+
+    @Test(expected = SecurityException::class)
+    fun testMessageAuthorizerRejectsMediaCategoryInPhase2() {
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_MEDIA, 1)
+    }
+
+    @Test(expected = SecurityException::class)
+    fun testMessageAuthorizerRejectsFileCategoryInPhase2() {
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_FILE, 1)
+    }
+
+    @Test
+    fun testPhase2AuthHandshakeInitValidation() {
+        val validInit = com.personal.rc.protocol.model.AuthHandshakeInit(
+            ephemeralPubKey = "EPH_KEY_B64",
+            timestampMs = System.currentTimeMillis(),
+            signature = "SIG_B64"
+        )
+        MessageValidator.validateAuthHandshakeInit(validInit)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testPhase2AuthHandshakeInitClockSkewRejected() {
+        val staleInit = com.personal.rc.protocol.model.AuthHandshakeInit(
+            ephemeralPubKey = "EPH_KEY_B64",
+            timestampMs = System.currentTimeMillis() - 120_000L,
+            signature = "SIG_B64"
+        )
+        MessageValidator.validateAuthHandshakeInit(staleInit)
+    }
+
+    @Test
+    fun testPhase2RekeyMessagesValidation() {
+        val validReq = com.personal.rc.protocol.model.RekeyRequest(
+            ephemeralPubKey = "EPH_KEY_B64",
+            nonce = "NONCE_B64",
+            timestampMs = System.currentTimeMillis()
+        )
+        MessageValidator.validateRekeyRequest(validReq)
+
+        val validResp = com.personal.rc.protocol.model.RekeyResponse(
+            ephemeralPubKey = "EPH_KEY_B64",
+            nonce = "NONCE_B64",
+            timestampMs = System.currentTimeMillis()
+        )
+        MessageValidator.validateRekeyResponse(validResp)
+    }
+
+    @Test
+    fun testPhase2HeartbeatValidation() {
+        val now = System.currentTimeMillis()
+        val ping = com.personal.rc.protocol.model.HeartbeatPing(timestampMs = now)
+        MessageValidator.validateHeartbeatPing(ping)
+
+        val pong = com.personal.rc.protocol.model.HeartbeatPong(echoTimestampMs = now)
+        MessageValidator.validateHeartbeatPong(pong)
+    }
 }

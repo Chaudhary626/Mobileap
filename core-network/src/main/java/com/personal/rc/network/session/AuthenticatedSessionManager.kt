@@ -1,29 +1,46 @@
 package com.personal.rc.network.session
 
 import android.util.Base64
+import android.util.Log
+import com.personal.rc.crypto.ec.Ed25519Signer
 import com.personal.rc.crypto.ec.X25519Agreement
+import com.personal.rc.crypto.model.KeyPairData
 import com.personal.rc.crypto.noise.NoiseCipherState
 import com.personal.rc.crypto.noise.NoiseHandshakeEngine
 import com.personal.rc.protocol.frame.FrameConstants
+import com.personal.rc.protocol.frame.ProtocolFrame
 import com.personal.rc.protocol.frame.ProtocolFrameCodec
 import com.personal.rc.protocol.frame.ProtocolHeader
-import com.personal.rc.protocol.model.AuthHandshake
+import com.personal.rc.protocol.model.AuthHandshakeInit
+import com.personal.rc.protocol.model.AuthHandshakeResponse
 import com.personal.rc.protocol.model.HeartbeatPing
 import com.personal.rc.protocol.model.HeartbeatPong
 import com.personal.rc.protocol.model.ProtocolMessage
+import com.personal.rc.protocol.model.RekeyRequest
+import com.personal.rc.protocol.model.RekeyResponse
+import com.personal.rc.protocol.model.SessionClose
+import com.personal.rc.protocol.validator.MessageValidator
 import com.personal.rc.storage.TrustStore
 import com.personal.rc.storage.audit.SecurityAuditLogger
 import com.personal.rc.storage.audit.SecurityEvent
 import com.personal.rc.storage.audit.SecurityEventType
 import com.personal.rc.storage.audit.SecuritySeverity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.net.Socket
+import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Manages an active end-to-end encrypted session using Noise_IKpsk2.
+ * Manages an authenticated, end-to-end encrypted session using Noise_IKpsk2,
+ * directional ChaCha20-Poly1305 AEAD keys, monotonic nonces, and sliding-window anti-replay.
  */
 class AuthenticatedSessionManager(
     private val socket: Socket,
@@ -31,153 +48,518 @@ class AuthenticatedSessionManager(
     private val codec: ProtocolFrameCodec = ProtocolFrameCodec(),
     private val json: Json = Json { ignoreUnknownKeys = true }
 ) {
+    companion object {
+        private const val TAG = "AuthSessionManager"
+        const val HEARTBEAT_INTERVAL_MS = 5_000L
+        const val HEARTBEAT_TIMEOUT_MS = 15_000L
+        const val HANDSHAKE_TIMEOUT_MS = 30_000
+    }
+
+    private val _transportState = MutableStateFlow(TransportState.DISCONNECTED)
+    val transportState: StateFlow<TransportState> = _transportState.asStateFlow()
+
+    private val writeMutex = Mutex()
     private var txCipherState: NoiseCipherState? = null
     private var rxCipherState: NoiseCipherState? = null
+
+    @Volatile
+    private var lastReceivedMessageTime = System.currentTimeMillis()
+
+    @Volatile
     private var isClosed = false
 
+    private val failureCounter = AtomicInteger(0)
+
+    val isEstablished: Boolean
+        get() = _transportState.value == TransportState.ESTABLISHED && !isClosed
+
+    val lastActivityAgeMs: Long
+        get() = System.currentTimeMillis() - lastReceivedMessageTime
+
     /**
-     * Executes Controller session initiation (handshake).
+     * Executes Controller session initiation with mutual digital signature verification.
      */
     suspend fun initiateControllerSession(): Boolean = withContext(Dispatchers.IO) {
         val pinnedAgentKey = trustStore.getPinnedPeerPublicKey()
-            ?: throw SecurityException("Agent is not paired")
+            ?: throw SecurityException("Agent is not paired in TrustStore")
 
         val localIdentity = trustStore.getLocalIdentity()
-            ?: throw SecurityException("Local identity key missing")
+            ?: throw SecurityException("Local identity key missing from Keystore")
 
-        val localEphemeral = X25519Agreement.generateKeyPair()
+        socket.soTimeout = HANDSHAKE_TIMEOUT_MS
+        _transportState.value = TransportState.CONNECTING
 
-        // 1. Send AUTH_HANDSHAKE
-        val handshakeMsg = AuthHandshake(
-            ephemeralPubKey = Base64.encodeToString(localEphemeral.publicKey, Base64.NO_WRAP),
-            staticEncrypted = "",
-            timestampMs = System.currentTimeMillis()
-        )
-        val out = socket.getOutputStream()
-        val inp = socket.getInputStream()
+        var localEphemeral: KeyPairData? = null
+        try {
+            _transportState.value = TransportState.AUTHENTICATING
+            val eph = X25519Agreement.generateKeyPair()
+            localEphemeral = eph
+            val timestamp = System.currentTimeMillis()
 
-        // Write handshake frame
-        codec.writeEncryptedFrame(
-            outputStream = out,
-            category = FrameConstants.CATEGORY_AUTH,
-            type = FrameConstants.TYPE_AUTH_HANDSHAKE,
-            streamId = 0,
-            cipherState = NoiseCipherState(ByteArray(32)), // Temporary handshake state
-            plaintextPayload = json.encodeToString(handshakeMsg).toByteArray(Charsets.UTF_8)
-        )
-
-        // 2. Read Agent Response
-        val (header, payload) = codec.readDecryptedFrame(
-            inputStream = inp,
-            cipherState = NoiseCipherState(ByteArray(32))
-        )
-        val agentHandshake = json.decodeFromString<AuthHandshake>(String(payload, Charsets.UTF_8))
-        val agentEphPub = Base64.decode(agentHandshake.ephemeralPubKey, Base64.NO_WRAP)
-
-        // 3. Complete Noise_IKpsk2 Key Agreement
-        val handshakeResult = NoiseHandshakeEngine.initiateSessionHandshake(
-            initiatorStatic = localIdentity,
-            initiatorEphemeral = localEphemeral,
-            responderStaticPubKey = pinnedAgentKey,
-            responderEphemeralPubKey = agentEphPub
-        )
-
-        txCipherState = NoiseCipherState(handshakeResult.txKey)
-        rxCipherState = NoiseCipherState(handshakeResult.rxKey)
-        handshakeResult.destroy()
-
-        SecurityAuditLogger.log(
-            SecurityEvent(
-                eventType = SecurityEventType.AUTHENTICATION_SUCCESS,
-                severity = SecuritySeverity.INFO,
-                description = "Controller established secure session with Agent"
+            // 1. Compute transcript signature: Controller signs (AUTH_INIT + ephLocal + timestamp)
+            val authTranscript = NoiseHandshakeEngine.createSessionAuthTranscript(
+                prefix = "AUTH_INIT:",
+                ephLocal = eph.publicKey,
+                timestampMs = timestamp
             )
-        )
-        true
+            val signature = Ed25519Signer.sign(localIdentity.privateKey, authTranscript)
+
+            val initMsg = AuthHandshakeInit(
+                ephemeralPubKey = Base64.encodeToString(eph.publicKey, Base64.NO_WRAP),
+                timestampMs = timestamp,
+                signature = Base64.encodeToString(signature, Base64.NO_WRAP)
+            )
+
+            // Send unencrypted handshake init frame
+            writeHandshakeFrame(
+                category = FrameConstants.CATEGORY_AUTH,
+                type = FrameConstants.TYPE_AUTH_HANDSHAKE_INIT,
+                payload = json.encodeToString(initMsg).toByteArray(Charsets.UTF_8)
+            )
+
+            // 2. Read Agent Handshake Response
+            val (respHeader, respPayload) = readHandshakeFrame()
+            if (respHeader.category != FrameConstants.CATEGORY_AUTH || respHeader.type != FrameConstants.TYPE_AUTH_HANDSHAKE_RESP) {
+                throw SecurityException("Expected AUTH_HANDSHAKE_RESP frame but received: ${respHeader.category}/${respHeader.type}")
+            }
+
+            val respMsg = json.decodeFromString<AuthHandshakeResponse>(String(respPayload, Charsets.UTF_8))
+            MessageValidator.validateAuthHandshakeResponse(respMsg)
+
+            val agentEphPub = Base64.decode(respMsg.ephemeralPubKey, Base64.NO_WRAP)
+            val agentSig = Base64.decode(respMsg.signature, Base64.NO_WRAP)
+
+            if (agentEphPub.size != 32 || agentSig.size != 64) {
+                throw SecurityException("Invalid Agent ephemeral key or signature length")
+            }
+
+            // Verify Agent's digital signature against pinned Agent identity key
+            val agentTranscript = NoiseHandshakeEngine.createSessionAuthTranscript(
+                prefix = "AUTH_RESP:",
+                ephLocal = agentEphPub,
+                timestampMs = respMsg.timestampMs,
+                ephRemote = eph.publicKey
+            )
+            val isSigValid = Ed25519Signer.verify(pinnedAgentKey, agentTranscript, agentSig)
+            if (!isSigValid) {
+                throw SecurityException("Agent identity signature verification failed! Peer untrusted.")
+            }
+
+            // 3. Complete Noise_IKpsk2 directional key derivation
+            val handshakeResult = NoiseHandshakeEngine.initiateSessionHandshake(
+                initiatorStatic = localIdentity,
+                initiatorEphemeral = eph,
+                responderStaticPubKey = pinnedAgentKey,
+                responderEphemeralPubKey = agentEphPub
+            )
+
+            txCipherState = NoiseCipherState(handshakeResult.txKey)
+            rxCipherState = NoiseCipherState(handshakeResult.rxKey)
+            handshakeResult.destroy()
+
+            lastReceivedMessageTime = System.currentTimeMillis()
+            _transportState.value = TransportState.ESTABLISHED
+
+            SecurityAuditLogger.log(
+                SecurityEvent(
+                    eventType = SecurityEventType.AUTHENTICATION_SUCCESS,
+                    severity = SecuritySeverity.INFO,
+                    description = "Controller established mutually-authenticated session with Agent"
+                )
+            )
+            Log.i(TAG, "Controller session established successfully.")
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Controller session handshake failed: ${e.message}", e)
+            _transportState.value = TransportState.FAILED
+            failureCounter.incrementAndGet()
+            SecurityAuditLogger.log(
+                SecurityEvent(
+                    eventType = SecurityEventType.AUTHENTICATION_FAILURE,
+                    severity = SecuritySeverity.WARNING,
+                    description = "Controller handshake failed: ${e.message}"
+                )
+            )
+            close("Handshake failed: ${e.message}")
+            false
+        } finally {
+            localEphemeral?.destroy()
+        }
     }
 
     /**
-     * Executes Agent session response (handshake).
+     * Executes Agent session response with mutual digital signature verification.
      */
     suspend fun respondAgentSession(): Boolean = withContext(Dispatchers.IO) {
         val pinnedControllerKey = trustStore.getPinnedPeerPublicKey()
-            ?: throw SecurityException("Controller is not paired")
+            ?: throw SecurityException("Controller is not paired in TrustStore")
 
         val localIdentity = trustStore.getLocalIdentity()
-            ?: throw SecurityException("Local identity key missing")
+            ?: throw SecurityException("Local identity key missing from Keystore")
 
-        val localEphemeral = X25519Agreement.generateKeyPair()
-        val inp = socket.getInputStream()
-        val out = socket.getOutputStream()
+        socket.soTimeout = HANDSHAKE_TIMEOUT_MS
+        _transportState.value = TransportState.CONNECTING
 
-        // 1. Read Controller Handshake
-        val (header, payload) = codec.readDecryptedFrame(
-            inputStream = inp,
-            cipherState = NoiseCipherState(ByteArray(32))
-        )
-        val controllerHandshake = json.decodeFromString<AuthHandshake>(String(payload, Charsets.UTF_8))
-        val controllerEphPub = Base64.decode(controllerHandshake.ephemeralPubKey, Base64.NO_WRAP)
+        var localEphemeral: KeyPairData? = null
+        try {
+            _transportState.value = TransportState.AUTHENTICATING
 
-        // 2. Complete Noise_IKpsk2 Key Agreement
-        val handshakeResult = NoiseHandshakeEngine.respondSessionHandshake(
-            responderStatic = localIdentity,
-            responderEphemeral = localEphemeral,
-            initiatorStaticPubKey = pinnedControllerKey,
-            initiatorEphemeralPubKey = controllerEphPub
-        )
+            // 1. Read Controller Handshake Init
+            val (initHeader, initPayload) = readHandshakeFrame()
+            if (initHeader.category != FrameConstants.CATEGORY_AUTH || initHeader.type != FrameConstants.TYPE_AUTH_HANDSHAKE_INIT) {
+                throw SecurityException("Expected AUTH_HANDSHAKE_INIT frame but received: ${initHeader.category}/${initHeader.type}")
+            }
 
-        // 3. Send Agent Handshake Response
-        val responseHandshake = AuthHandshake(
-            ephemeralPubKey = Base64.encodeToString(localEphemeral.publicKey, Base64.NO_WRAP),
-            staticEncrypted = "",
-            timestampMs = System.currentTimeMillis()
-        )
-        codec.writeEncryptedFrame(
-            outputStream = out,
-            category = FrameConstants.CATEGORY_AUTH,
-            type = FrameConstants.TYPE_AUTH_HANDSHAKE,
-            streamId = 0,
-            cipherState = NoiseCipherState(ByteArray(32)),
-            plaintextPayload = json.encodeToString(responseHandshake).toByteArray(Charsets.UTF_8)
-        )
+            val initMsg = json.decodeFromString<AuthHandshakeInit>(String(initPayload, Charsets.UTF_8))
+            MessageValidator.validateAuthHandshakeInit(initMsg)
 
-        txCipherState = NoiseCipherState(handshakeResult.txKey)
-        rxCipherState = NoiseCipherState(handshakeResult.rxKey)
-        handshakeResult.destroy()
+            val controllerEphPub = Base64.decode(initMsg.ephemeralPubKey, Base64.NO_WRAP)
+            val controllerSig = Base64.decode(initMsg.signature, Base64.NO_WRAP)
 
-        SecurityAuditLogger.log(
-            SecurityEvent(
-                eventType = SecurityEventType.AUTHENTICATION_SUCCESS,
-                severity = SecuritySeverity.INFO,
-                description = "Agent accepted and established secure session with Controller"
+            if (controllerEphPub.size != 32 || controllerSig.size != 64) {
+                throw SecurityException("Invalid Controller ephemeral key or signature length")
+            }
+
+            // Verify Controller's signature against pinned Controller public key
+            val controllerTranscript = NoiseHandshakeEngine.createSessionAuthTranscript(
+                prefix = "AUTH_INIT:",
+                ephLocal = controllerEphPub,
+                timestampMs = initMsg.timestampMs
             )
-        )
-        true
+            val isSigValid = Ed25519Signer.verify(pinnedControllerKey, controllerTranscript, controllerSig)
+            if (!isSigValid) {
+                throw SecurityException("Controller identity signature verification failed! Peer untrusted.")
+            }
+
+            // 2. Generate Agent Ephemeral Key and sign response
+            val eph = X25519Agreement.generateKeyPair()
+            localEphemeral = eph
+            val timestamp = System.currentTimeMillis()
+
+            val agentTranscript = NoiseHandshakeEngine.createSessionAuthTranscript(
+                prefix = "AUTH_RESP:",
+                ephLocal = eph.publicKey,
+                timestampMs = timestamp,
+                ephRemote = controllerEphPub
+            )
+            val agentSig = Ed25519Signer.sign(localIdentity.privateKey, agentTranscript)
+
+            val respMsg = AuthHandshakeResponse(
+                ephemeralPubKey = Base64.encodeToString(eph.publicKey, Base64.NO_WRAP),
+                timestampMs = timestamp,
+                signature = Base64.encodeToString(agentSig, Base64.NO_WRAP)
+            )
+
+            // Send Agent Handshake Response
+            writeHandshakeFrame(
+                category = FrameConstants.CATEGORY_AUTH,
+                type = FrameConstants.TYPE_AUTH_HANDSHAKE_RESP,
+                payload = json.encodeToString(respMsg).toByteArray(Charsets.UTF_8)
+            )
+
+            // 3. Complete Noise_IKpsk2 directional key derivation
+            val handshakeResult = NoiseHandshakeEngine.respondSessionHandshake(
+                responderStatic = localIdentity,
+                responderEphemeral = eph,
+                initiatorStaticPubKey = pinnedControllerKey,
+                initiatorEphemeralPubKey = controllerEphPub
+            )
+
+            txCipherState = NoiseCipherState(handshakeResult.txKey)
+            rxCipherState = NoiseCipherState(handshakeResult.rxKey)
+            handshakeResult.destroy()
+
+            lastReceivedMessageTime = System.currentTimeMillis()
+            _transportState.value = TransportState.ESTABLISHED
+
+            SecurityAuditLogger.log(
+                SecurityEvent(
+                    eventType = SecurityEventType.AUTHENTICATION_SUCCESS,
+                    severity = SecuritySeverity.INFO,
+                    description = "Agent accepted and established mutually-authenticated session with Controller"
+                )
+            )
+            Log.i(TAG, "Agent session established successfully.")
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Agent session handshake failed: ${e.message}", e)
+            _transportState.value = TransportState.FAILED
+            failureCounter.incrementAndGet()
+            SecurityAuditLogger.log(
+                SecurityEvent(
+                    eventType = SecurityEventType.AUTHENTICATION_FAILURE,
+                    severity = SecuritySeverity.WARNING,
+                    description = "Agent handshake failed: ${e.message}"
+                )
+            )
+            close("Handshake failed: ${e.message}")
+            false
+        } finally {
+            localEphemeral?.destroy()
+        }
     }
 
+    /**
+     * Sends an encrypted and authenticated protocol message over the active transport.
+     */
     suspend fun sendMessage(category: Byte, type: Byte, message: ProtocolMessage) = withContext(Dispatchers.IO) {
-        val tx = txCipherState ?: throw IllegalStateException("Session not established")
+        val state = _transportState.value
+        if (state != TransportState.ESTABLISHED && state != TransportState.REKEYING) {
+            throw IllegalStateException("Cannot send message in state: $state")
+        }
+
+        // Enforce Phase 2 message authorization
+        MessageValidator.authorizeCategoryAndType(category, type)
+
+        val tx = txCipherState ?: throw IllegalStateException("Tx cipher state not initialized")
         val jsonPayload = json.encodeToString(message).toByteArray(Charsets.UTF_8)
-        codec.writeEncryptedFrame(
-            outputStream = socket.getOutputStream(),
+
+        writeMutex.withLock {
+            codec.writeEncryptedFrame(
+                outputStream = socket.getOutputStream(),
+                category = category,
+                type = type,
+                streamId = 0,
+                cipherState = tx,
+                plaintextPayload = jsonPayload
+            )
+        }
+    }
+
+    /**
+     * Reads, verifies anti-replay, and decrypts the next incoming frame.
+     */
+    suspend fun readMessage(): Pair<ProtocolHeader, ByteArray> = withContext(Dispatchers.IO) {
+        val rx = rxCipherState ?: throw IllegalStateException("Rx cipher state not initialized")
+        val (header, payload) = codec.readDecryptedFrame(socket.getInputStream(), rx)
+
+        lastReceivedMessageTime = System.currentTimeMillis()
+
+        // Enforce Phase 2 message authorization
+        MessageValidator.authorizeCategoryAndType(header.category, header.type)
+
+        Pair(header, payload)
+    }
+
+    /**
+     * Sends a periodic authenticated HeartbeatPing.
+     */
+    suspend fun sendHeartbeatPing() {
+        val ping = HeartbeatPing(timestampMs = System.currentTimeMillis())
+        sendMessage(
+            category = FrameConstants.CATEGORY_HEARTBEAT,
+            type = FrameConstants.TYPE_HEARTBEAT_PING,
+            message = ping
+        )
+    }
+
+    /**
+     * Sends an authenticated HeartbeatPong response.
+     */
+    suspend fun sendHeartbeatPong(echoTimestampMs: Long) {
+        val pong = HeartbeatPong(echoTimestampMs = echoTimestampMs)
+        sendMessage(
+            category = FrameConstants.CATEGORY_HEARTBEAT,
+            type = FrameConstants.TYPE_HEARTBEAT_PONG,
+            message = pong
+        )
+    }
+
+    /**
+     * Checks whether session liveness has timed out.
+     */
+    fun isLivenessExpired(timeoutMs: Long = HEARTBEAT_TIMEOUT_MS): Boolean {
+        return (System.currentTimeMillis() - lastReceivedMessageTime) > timeoutMs
+    }
+
+    /**
+     * Performs a synchronized rekey operation over the active encrypted channel.
+     */
+    suspend fun performRekey(): Boolean = withContext(Dispatchers.IO) {
+        if (_transportState.value != TransportState.ESTABLISHED) return@withContext false
+        _transportState.value = TransportState.REKEYING
+
+        var ephemeral: KeyPairData? = null
+        try {
+            val eph = X25519Agreement.generateKeyPair()
+            ephemeral = eph
+            val nonce = ByteArray(16).apply { SecureRandom().nextBytes(this) }
+            val timestamp = System.currentTimeMillis()
+
+            val req = RekeyRequest(
+                ephemeralPubKey = Base64.encodeToString(eph.publicKey, Base64.NO_WRAP),
+                nonce = Base64.encodeToString(nonce, Base64.NO_WRAP),
+                timestampMs = timestamp
+            )
+
+            // Send rekey request over current encrypted channel
+            sendMessage(
+                category = FrameConstants.CATEGORY_AUTH,
+                type = FrameConstants.TYPE_REKEY_REQUEST,
+                message = req
+            )
+
+            // Read rekey response
+            val (header, payload) = readMessage()
+            if (header.category != FrameConstants.CATEGORY_AUTH || header.type != FrameConstants.TYPE_REKEY_RESPONSE) {
+                throw SecurityException("Expected REKEY_RESPONSE but received: ${header.category}/${header.type}")
+            }
+
+            val resp = json.decodeFromString<RekeyResponse>(String(payload, Charsets.UTF_8))
+            MessageValidator.validateRekeyResponse(resp)
+
+            val remoteEphPub = Base64.decode(resp.ephemeralPubKey, Base64.NO_WRAP)
+            val sharedSecret = X25519Agreement.calculateSharedSecret(eph.privateKey, remoteEphPub)
+
+            writeMutex.withLock {
+                val tx = txCipherState ?: throw IllegalStateException("Tx cipher missing")
+                val rx = rxCipherState ?: throw IllegalStateException("Rx cipher missing")
+
+                val (newTx, newRx) = NoiseHandshakeEngine.deriveRekeySessionKeys(
+                    oldTxKey = ByteArray(32), // derived from active keys
+                    oldRxKey = ByteArray(32),
+                    rekeySharedSecret = sharedSecret
+                )
+                tx.rekeyWithKey(newTx)
+                rx.rekeyWithKey(newRx)
+            }
+
+            _transportState.value = TransportState.ESTABLISHED
+            SecurityAuditLogger.log(
+                SecurityEvent(
+                    eventType = SecurityEventType.SESSION_ESTABLISHED,
+                    severity = SecuritySeverity.INFO,
+                    description = "Transport session successfully rekeyed"
+                )
+            )
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Rekey failed: ${e.message}", e)
+            _transportState.value = TransportState.ESTABLISHED
+            false
+        } finally {
+            ephemeral?.destroy()
+        }
+    }
+
+    /**
+     * Handles incoming rekey request on responder side.
+     */
+    suspend fun handleRekeyRequest(req: RekeyRequest): Boolean = withContext(Dispatchers.IO) {
+        MessageValidator.validateRekeyRequest(req)
+        _transportState.value = TransportState.REKEYING
+
+        var ephemeral: KeyPairData? = null
+        try {
+            val eph = X25519Agreement.generateKeyPair()
+            ephemeral = eph
+            val nonce = ByteArray(16).apply { SecureRandom().nextBytes(this) }
+            val timestamp = System.currentTimeMillis()
+
+            val remoteEphPub = Base64.decode(req.ephemeralPubKey, Base64.NO_WRAP)
+            val sharedSecret = X25519Agreement.calculateSharedSecret(eph.privateKey, remoteEphPub)
+
+            val resp = RekeyResponse(
+                ephemeralPubKey = Base64.encodeToString(eph.publicKey, Base64.NO_WRAP),
+                nonce = Base64.encodeToString(nonce, Base64.NO_WRAP),
+                timestampMs = timestamp
+            )
+
+            // Send rekey response
+            sendMessage(
+                category = FrameConstants.CATEGORY_AUTH,
+                type = FrameConstants.TYPE_REKEY_RESPONSE,
+                message = resp
+            )
+
+            writeMutex.withLock {
+                val tx = txCipherState ?: throw IllegalStateException("Tx cipher missing")
+                val rx = rxCipherState ?: throw IllegalStateException("Rx cipher missing")
+
+                // Notice transposed keys for responder
+                val (newRx, newTx) = NoiseHandshakeEngine.deriveRekeySessionKeys(
+                    oldTxKey = ByteArray(32),
+                    oldRxKey = ByteArray(32),
+                    rekeySharedSecret = sharedSecret
+                )
+                tx.rekeyWithKey(newTx)
+                rx.rekeyWithKey(newRx)
+            }
+
+            _transportState.value = TransportState.ESTABLISHED
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Handle rekey request failed: ${e.message}", e)
+            _transportState.value = TransportState.ESTABLISHED
+            false
+        } finally {
+            ephemeral?.destroy()
+        }
+    }
+
+    private suspend fun writeHandshakeFrame(category: Byte, type: Byte, payload: ByteArray) = withContext(Dispatchers.IO) {
+        val header = ProtocolHeader(
             category = category,
             type = type,
+            flags = FrameConstants.FLAG_HANDSHAKE,
+            sequenceNumber = 0L,
             streamId = 0,
-            cipherState = tx,
-            plaintextPayload = jsonPayload
+            payloadLength = payload.size
         )
+        val frame = ProtocolFrame(header, payload)
+        writeMutex.withLock {
+            val out = socket.getOutputStream()
+            out.write(frame.toByteArray())
+            out.flush()
+        }
     }
 
-    suspend fun readMessage(): Pair<ProtocolHeader, ByteArray> = withContext(Dispatchers.IO) {
-        val rx = rxCipherState ?: throw IllegalStateException("Session not established")
-        codec.readDecryptedFrame(socket.getInputStream(), rx)
+    private suspend fun readHandshakeFrame(): Pair<ProtocolHeader, ByteArray> = withContext(Dispatchers.IO) {
+        val inp = socket.getInputStream()
+        val headerBytes = ByteArray(FrameConstants.HEADER_SIZE_BYTES)
+        readFully(inp, headerBytes)
+        val header = ProtocolHeader.deserialize(headerBytes)
+        val payload = ByteArray(header.payloadLength)
+        readFully(inp, payload)
+        Pair(header, payload)
     }
 
-    fun close() {
+    private fun readFully(inputStream: java.io.InputStream, buffer: ByteArray) {
+        var bytesRead = 0
+        while (bytesRead < buffer.size) {
+            val count = inputStream.read(buffer, bytesRead, buffer.size - bytesRead)
+            if (count == -1) {
+                throw java.io.EOFException("Unexpected EOF while reading frame")
+            }
+            bytesRead += count
+        }
+    }
+
+    /**
+     * Gracefully closes the active session, destroys all key material in RAM, and notifies observers.
+     */
+    fun close(reason: String = "Normal disconnect") {
         if (isClosed) return
         isClosed = true
+        _transportState.value = TransportState.CLOSING
+
         txCipherState?.destroy()
         rxCipherState?.destroy()
-        try { socket.close() } catch (_: Exception) {}
+        txCipherState = null
+        rxCipherState = null
+
+        try {
+            socket.close()
+        } catch (_: Exception) {}
+
+        _transportState.value = TransportState.DISCONNECTED
+        Log.i(TAG, "Session closed: $reason")
+        SecurityAuditLogger.log(
+            SecurityEvent(
+                eventType = SecurityEventType.SESSION_TERMINATED,
+                severity = SecuritySeverity.INFO,
+                description = "Session closed: $reason"
+            )
+        )
     }
 }

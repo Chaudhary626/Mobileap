@@ -128,4 +128,42 @@ object NoiseHandshakeEngine {
             handshakeHash = hHash
         )
     }
+
+    /**
+     * Computes the transcript hash for session authentication signatures.
+     */
+    fun createSessionAuthTranscript(
+        prefix: String,
+        ephLocal: ByteArray,
+        timestampMs: Long,
+        ephRemote: ByteArray? = null
+    ): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(prefix.toByteArray(Charsets.UTF_8))
+        digest.update(ephLocal)
+        ephRemote?.let { digest.update(it) }
+        val timeBytes = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(timestampMs).array()
+        digest.update(timeBytes)
+        return digest.digest()
+    }
+
+    /**
+     * Derives fresh directional session keys during a rekey operation.
+     */
+    fun deriveRekeySessionKeys(
+        oldTxKey: ByteArray,
+        oldRxKey: ByteArray,
+        rekeySharedSecret: ByteArray
+    ): Pair<ByteArray, ByteArray> {
+        val ikm = ByteBuffer.allocate(oldTxKey.size + oldRxKey.size + rekeySharedSecret.size)
+            .put(oldTxKey)
+            .put(oldRxKey)
+            .put(rekeySharedSecret)
+            .array()
+
+        val prk = HkdfSha256.extract("SESSION_REKEY_SALT".toByteArray(Charsets.UTF_8), ikm)
+        val newTx = HkdfSha256.expand(prk, "REKEY_TX_KEY".toByteArray(Charsets.UTF_8), CryptoConstants.KEY_SIZE_BYTES)
+        val newRx = HkdfSha256.expand(prk, "REKEY_RX_KEY".toByteArray(Charsets.UTF_8), CryptoConstants.KEY_SIZE_BYTES)
+        return Pair(newTx, newRx)
+    }
 }

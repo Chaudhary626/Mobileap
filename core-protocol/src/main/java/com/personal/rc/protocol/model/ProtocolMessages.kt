@@ -40,8 +40,43 @@ data class PairComplete(
 @Serializable
 data class AuthHandshake(
     val ephemeralPubKey: String,          // Base64
-    val staticEncrypted: String,           // Base64
+    val staticEncrypted: String = "",     // Base64
     val timestampMs: Long
+) : ProtocolMessage
+
+@Serializable
+data class AuthHandshakeInit(
+    val ephemeralPubKey: String,          // Base64 (32 bytes)
+    val timestampMs: Long,
+    val signature: String                 // Base64 (64 bytes Ed25519)
+) : ProtocolMessage
+
+@Serializable
+data class AuthHandshakeResponse(
+    val ephemeralPubKey: String,          // Base64 (32 bytes)
+    val timestampMs: Long,
+    val signature: String                 // Base64 (64 bytes Ed25519)
+) : ProtocolMessage
+
+@Serializable
+data class RekeyRequest(
+    val ephemeralPubKey: String,          // Base64
+    val nonce: String,                    // Base64
+    val timestampMs: Long
+) : ProtocolMessage
+
+@Serializable
+data class RekeyResponse(
+    val ephemeralPubKey: String,          // Base64
+    val nonce: String,                    // Base64
+    val timestampMs: Long
+) : ProtocolMessage
+
+@Serializable
+data class TransportErrorMessage(
+    val errorCode: Int,
+    val description: String,
+    val timestampMs: Long = 0L
 ) : ProtocolMessage
 
 @Serializable

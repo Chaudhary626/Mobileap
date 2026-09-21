@@ -1,18 +1,94 @@
 package com.personal.rc.protocol.validator
 
+import com.personal.rc.protocol.frame.FrameConstants
+import com.personal.rc.protocol.model.AuthHandshakeInit
+import com.personal.rc.protocol.model.AuthHandshakeResponse
 import com.personal.rc.protocol.model.ControlSwipe
 import com.personal.rc.protocol.model.ControlTap
 import com.personal.rc.protocol.model.ControlText
+import com.personal.rc.protocol.model.HeartbeatPing
+import com.personal.rc.protocol.model.HeartbeatPong
 import com.personal.rc.protocol.model.KillRequest
+import com.personal.rc.protocol.model.RekeyRequest
+import com.personal.rc.protocol.model.RekeyResponse
 import com.personal.rc.protocol.model.ScreenConfig
+import com.personal.rc.protocol.model.TransportErrorMessage
 
 /**
- * Strict sanity and boundary validator for all incoming protocol messages.
+ * Strict sanity, boundary, and authorization validator for protocol messages.
  */
 object MessageValidator {
 
     private const val MAX_CLOCK_SKEW_MS = 60_000L // 60 seconds
     private const val MAX_TEXT_LENGTH = 1_000
+
+    /**
+     * Enforces Phase 2 message authorization policy.
+     * Rejects all Phase 3+ commands (taps, swipes, screen streaming, media, file transfer).
+     */
+    fun authorizeCategoryAndType(category: Byte, type: Byte) {
+        when (category) {
+            FrameConstants.CATEGORY_PAIRING,
+            FrameConstants.CATEGORY_AUTH,
+            FrameConstants.CATEGORY_HEARTBEAT,
+            FrameConstants.CATEGORY_SYSTEM,
+            FrameConstants.CATEGORY_KILL,
+            FrameConstants.CATEGORY_CLOSE -> {
+                // Allowed Phase 1 & 2 transport/session categories
+            }
+            FrameConstants.CATEGORY_CONTROL,
+            FrameConstants.CATEGORY_SCREEN,
+            FrameConstants.CATEGORY_MEDIA,
+            FrameConstants.CATEGORY_FILE -> {
+                throw SecurityException("Unauthorized Phase 3+ message category rejected by transport: $category")
+            }
+            else -> {
+                throw SecurityException("Unknown/unsupported protocol message category: $category")
+            }
+        }
+    }
+
+    fun validateAuthHandshakeInit(init: AuthHandshakeInit) {
+        val skew = Math.abs(System.currentTimeMillis() - init.timestampMs)
+        require(skew <= MAX_CLOCK_SKEW_MS) { "AuthHandshakeInit clock skew too high: ${skew}ms" }
+        require(init.ephemeralPubKey.isNotBlank()) { "Missing ephemeral public key" }
+        require(init.signature.isNotBlank()) { "Missing auth signature" }
+    }
+
+    fun validateAuthHandshakeResponse(resp: AuthHandshakeResponse) {
+        val skew = Math.abs(System.currentTimeMillis() - resp.timestampMs)
+        require(skew <= MAX_CLOCK_SKEW_MS) { "AuthHandshakeResponse clock skew too high: ${skew}ms" }
+        require(resp.ephemeralPubKey.isNotBlank()) { "Missing ephemeral public key" }
+        require(resp.signature.isNotBlank()) { "Missing auth signature" }
+    }
+
+    fun validateRekeyRequest(req: RekeyRequest) {
+        val skew = Math.abs(System.currentTimeMillis() - req.timestampMs)
+        require(skew <= MAX_CLOCK_SKEW_MS) { "RekeyRequest clock skew too high: ${skew}ms" }
+        require(req.ephemeralPubKey.isNotBlank()) { "Missing rekey ephemeral public key" }
+        require(req.nonce.isNotBlank()) { "Missing rekey nonce" }
+    }
+
+    fun validateRekeyResponse(resp: RekeyResponse) {
+        val skew = Math.abs(System.currentTimeMillis() - resp.timestampMs)
+        require(skew <= MAX_CLOCK_SKEW_MS) { "RekeyResponse clock skew too high: ${skew}ms" }
+        require(resp.ephemeralPubKey.isNotBlank()) { "Missing rekey ephemeral public key" }
+        require(resp.nonce.isNotBlank()) { "Missing rekey nonce" }
+    }
+
+    fun validateHeartbeatPing(ping: HeartbeatPing) {
+        val skew = Math.abs(System.currentTimeMillis() - ping.timestampMs)
+        require(skew <= MAX_CLOCK_SKEW_MS) { "HeartbeatPing clock skew too high: ${skew}ms" }
+    }
+
+    fun validateHeartbeatPong(pong: HeartbeatPong) {
+        val skew = Math.abs(System.currentTimeMillis() - pong.echoTimestampMs)
+        require(skew <= MAX_CLOCK_SKEW_MS) { "HeartbeatPong echo timestamp skew too high: ${skew}ms" }
+    }
+
+    fun validateTransportError(err: TransportErrorMessage) {
+        require(err.errorCode in 1..100) { "Invalid transport error code: ${err.errorCode}" }
+    }
 
     fun validateTap(tap: ControlTap) {
         require(tap.xRatio in 0.0f..1.0f) { "Tap xRatio out of bounds: ${tap.xRatio}" }

@@ -14,8 +14,10 @@ import com.personal.rc.storage.TrustStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.Socket
 
@@ -102,6 +104,7 @@ class ControllerSessionCoordinator(
         val agent = _discoveredAgent.value ?: return
         if (!trustStore.isPaired()) return
 
+        sessionJob?.cancel()
         sessionJob = scope.launch {
             try {
                 val socket = tcpClient.connect(agent.host.hostAddress ?: "127.0.0.1", agent.port)
@@ -110,14 +113,49 @@ class ControllerSessionCoordinator(
                 if (authSuccess) {
                     activeSession = session
                     _controllerState.value = ControllerState.SESSION_CONNECTED
+
+                    // Launch Heartbeat loop
+                    val heartbeatJob = launch {
+                        while (isActive && session.isEstablished) {
+                            delay(AuthenticatedSessionManager.HEARTBEAT_INTERVAL_MS)
+                            try {
+                                session.sendHeartbeatPing()
+                            } catch (e: Exception) {
+                                break
+                            }
+                        }
+                    }
+
+                    // Launch Reader loop
+                    try {
+                        while (isActive && session.isEstablished) {
+                            val (header, payload) = session.readMessage()
+                            when (header.category) {
+                                FrameConstants.CATEGORY_HEARTBEAT -> {
+                                    // Heartbeat pong received and validated
+                                }
+                                FrameConstants.CATEGORY_CLOSE -> {
+                                    break
+                                }
+                            }
+                        }
+                    } finally {
+                        heartbeatJob.cancel()
+                    }
                 } else {
                     session.close()
                     _controllerState.value = ControllerState.DISCONNECTED
                 }
             } catch (e: Exception) {
                 _controllerState.value = ControllerState.DISCONNECTED
+            } finally {
+                disconnectSession()
             }
         }
+    }
+
+    suspend fun performRekey(): Boolean {
+        return activeSession?.performRekey() ?: false
     }
 
     suspend fun triggerKillSwitch(tier: Int = 1) {
@@ -136,19 +174,22 @@ class ControllerSessionCoordinator(
             tier = tier
         )
 
-        session.sendMessage(
-            category = FrameConstants.CATEGORY_KILL,
-            type = FrameConstants.TYPE_KILL_REQUEST,
-            message = killMsg
-        )
-
-        disconnectSession()
+        try {
+            session.sendMessage(
+                category = FrameConstants.CATEGORY_KILL,
+                type = FrameConstants.TYPE_KILL_REQUEST,
+                message = killMsg
+            )
+        } finally {
+            disconnectSession()
+        }
     }
 
     fun disconnectSession() {
         activeSession?.close()
         activeSession = null
         sessionJob?.cancel()
+        sessionJob = null
         _controllerState.value = ControllerState.DISCONNECTED
     }
 }

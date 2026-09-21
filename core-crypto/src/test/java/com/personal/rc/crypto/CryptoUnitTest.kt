@@ -295,4 +295,52 @@ class CryptoUnitTest {
         secureKey.destroy()
         assertTrue(raw.contentEquals(zeroBytes))
     }
+
+    @Test
+    fun testSessionAuthTranscriptGeneration() {
+        val eph = ByteArray(32) { (it + 1).toByte() }
+        val time = 1700000000000L
+        val transcript1 = NoiseHandshakeEngine.createSessionAuthTranscript("AUTH_INIT:", eph, time)
+        val transcript2 = NoiseHandshakeEngine.createSessionAuthTranscript("AUTH_INIT:", eph, time)
+
+        assertEquals(32, transcript1.size)
+        assertArrayEquals(transcript1, transcript2)
+
+        val transcriptDiffPrefix = NoiseHandshakeEngine.createSessionAuthTranscript("AUTH_RESP:", eph, time)
+        assertFalse(transcript1.contentEquals(transcriptDiffPrefix))
+
+        val transcriptDiffTime = NoiseHandshakeEngine.createSessionAuthTranscript("AUTH_INIT:", eph, time + 1000)
+        assertFalse(transcript1.contentEquals(transcriptDiffTime))
+    }
+
+    @Test
+    fun testDeriveRekeySessionKeys() {
+        val oldTx = ByteArray(32) { 1.toByte() }
+        val oldRx = ByteArray(32) { 2.toByte() }
+        val sharedSecret = ByteArray(32) { 3.toByte() }
+
+        val (newTx, newRx) = NoiseHandshakeEngine.deriveRekeySessionKeys(oldTx, oldRx, sharedSecret)
+        assertEquals(32, newTx.size)
+        assertEquals(32, newRx.size)
+        assertFalse(newTx.contentEquals(oldTx))
+        assertFalse(newRx.contentEquals(oldRx))
+        assertFalse(newTx.contentEquals(newRx))
+    }
+
+    @Test
+    fun testNoiseCipherStateRekeyWithKeyResetsSequence() {
+        val key1 = ByteArray(32) { 10.toByte() }
+        val cipherState = NoiseCipherState(key1)
+
+        val (seq1, _) = cipherState.encrypt(null, "Msg1".toByteArray())
+        val (seq2, _) = cipherState.encrypt(null, "Msg2".toByteArray())
+        assertEquals(0L, seq1)
+        assertEquals(1L, seq2)
+
+        val key2 = ByteArray(32) { 20.toByte() }
+        cipherState.rekeyWithKey(key2)
+
+        val (seqAfterRekey, _) = cipherState.encrypt(null, "MsgAfterRekey".toByteArray())
+        assertEquals(0L, seqAfterRekey)
+    }
 }

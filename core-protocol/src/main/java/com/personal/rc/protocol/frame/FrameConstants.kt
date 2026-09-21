@@ -34,6 +34,11 @@ object FrameConstants {
     const val TYPE_PAIR_COMPLETE: Byte = 0x04
 
     const val TYPE_AUTH_HANDSHAKE: Byte = 0x01
+    const val TYPE_AUTH_HANDSHAKE_INIT: Byte = 0x01
+    const val TYPE_AUTH_HANDSHAKE_RESP: Byte = 0x02
+    const val TYPE_REKEY_REQUEST: Byte = 0x03
+    const val TYPE_REKEY_RESPONSE: Byte = 0x04
+    const val TYPE_TRANSPORT_ERROR: Byte = 0x05
 
     const val TYPE_HEARTBEAT_PING: Byte = 0x01
     const val TYPE_HEARTBEAT_PONG: Byte = 0x02
@@ -50,4 +55,16 @@ object FrameConstants {
     const val TYPE_KILL_CONFIRM: Byte = 0x02
 
     const val TYPE_SESSION_CLOSE: Byte = 0x01
+
+    // Transport Error Codes
+    const val ERR_CODE_AUTH_FAILED: Int = 1
+    const val ERR_CODE_REPLAY_DETECTED: Int = 2
+    const val ERR_CODE_INVALID_FRAME: Int = 3
+    const val ERR_CODE_UNSUPPORTED_VERSION: Int = 4
+    const val ERR_CODE_TIMEOUT: Int = 5
+    const val ERR_CODE_RATE_LIMITED: Int = 6
+    const val ERR_CODE_UNAUTHORIZED_PEER: Int = 7
+    const val ERR_CODE_MESSAGE_TOO_LARGE: Int = 8
+    const val ERR_CODE_INVALID_STATE: Int = 9
+    const val ERR_CODE_UNAUTHORIZED_MESSAGE_TYPE: Int = 10
 }
