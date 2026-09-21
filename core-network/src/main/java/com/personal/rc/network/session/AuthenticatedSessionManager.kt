@@ -71,7 +71,7 @@ class AuthenticatedSessionManager(
     private val failureCounter = AtomicInteger(0)
 
     val isEstablished: Boolean
-        get() = _transportState.value == TransportState.ESTABLISHED && !isClosed
+        get() = _transportState.value == TransportState.ESTABLISHED && !isClosed && socket.isConnected && !socket.isClosed
 
     val lastActivityAgeMs: Long
         get() = System.currentTimeMillis() - lastReceivedMessageTime
@@ -91,6 +91,7 @@ class AuthenticatedSessionManager(
 
         var localEphemeral: KeyPairData? = null
         try {
+            Log.i(TAG, "Controller initiating authenticated session handshake...")
             _transportState.value = TransportState.AUTHENTICATING
             val eph = X25519Agreement.generateKeyPair()
             localEphemeral = eph
@@ -157,6 +158,8 @@ class AuthenticatedSessionManager(
             rxCipherState = NoiseCipherState(handshakeResult.rxKey)
             handshakeResult.destroy()
 
+            // Switch socket read timeout to 0 (infinite read timeout, governed by heartbeat watchdog)
+            socket.soTimeout = 0
             lastReceivedMessageTime = System.currentTimeMillis()
             _transportState.value = TransportState.ESTABLISHED
 
@@ -167,7 +170,7 @@ class AuthenticatedSessionManager(
                     description = "Controller established mutually-authenticated session with Agent"
                 )
             )
-            Log.i(TAG, "Controller session established successfully.")
+            Log.i(TAG, "Controller authenticated session established successfully.")
             true
         } catch (e: Exception) {
             Log.e(TAG, "Controller session handshake failed: ${e.message}", e)
@@ -269,6 +272,8 @@ class AuthenticatedSessionManager(
             rxCipherState = NoiseCipherState(handshakeResult.rxKey)
             handshakeResult.destroy()
 
+            // Switch socket read timeout to 0 (infinite read timeout, governed by heartbeat watchdog)
+            socket.soTimeout = 0
             lastReceivedMessageTime = System.currentTimeMillis()
             _transportState.value = TransportState.ESTABLISHED
 
@@ -279,7 +284,7 @@ class AuthenticatedSessionManager(
                     description = "Agent accepted and established mutually-authenticated session with Controller"
                 )
             )
-            Log.i(TAG, "Agent session established successfully.")
+            Log.i(TAG, "Agent authenticated session established successfully.")
             true
         } catch (e: Exception) {
             Log.e(TAG, "Agent session handshake failed: ${e.message}", e)
@@ -346,6 +351,7 @@ class AuthenticatedSessionManager(
      */
     suspend fun sendHeartbeatPing() {
         val ping = HeartbeatPing(timestampMs = System.currentTimeMillis())
+        Log.d(TAG, "Sending Heartbeat Ping (timestamp=${ping.timestampMs})")
         sendMessage(
             category = FrameConstants.CATEGORY_HEARTBEAT,
             type = FrameConstants.TYPE_HEARTBEAT_PING,
@@ -358,6 +364,7 @@ class AuthenticatedSessionManager(
      */
     suspend fun sendHeartbeatPong(echoTimestampMs: Long) {
         val pong = HeartbeatPong(echoTimestampMs = echoTimestampMs)
+        Log.d(TAG, "Sending Heartbeat Pong (echoTimestamp=$echoTimestampMs)")
         sendMessage(
             category = FrameConstants.CATEGORY_HEARTBEAT,
             type = FrameConstants.TYPE_HEARTBEAT_PONG,

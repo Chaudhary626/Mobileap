@@ -90,6 +90,7 @@ class AgentForegroundService : Service() {
         tcpServer.start { clientSocket ->
             if (!trustStore.isPaired()) {
                 // Execute pairing flow
+                android.util.Log.i("AgentService", "Client connected in pairing mode. Executing pairing...")
                 _serviceState.value = AgentServiceState.PAIRING_MODE
                 pairingCoordinator.executePairing(clientSocket) { sasCode ->
                     _activeSasCode.value = sasCode
@@ -100,7 +101,11 @@ class AgentForegroundService : Service() {
                     }
                 }
                 if (trustStore.isPaired()) {
+                    android.util.Log.i("AgentService", "Pairing completed successfully. State -> READY_PAIRED")
                     _serviceState.value = AgentServiceState.READY_PAIRED
+                } else {
+                    android.util.Log.i("AgentService", "Pairing failed or rejected. State -> PAIRING_MODE")
+                    _serviceState.value = AgentServiceState.PAIRING_MODE
                 }
             } else {
                 // Enforce strict 1-to-1 active session limit
@@ -111,19 +116,22 @@ class AgentForegroundService : Service() {
                 }
 
                 // Execute secure session flow
+                android.util.Log.i("AgentService", "Paired client connected. Initiating handshake response...")
                 val session = AuthenticatedSessionManager(clientSocket, trustStore)
                 var watchdogJob: kotlinx.coroutines.Job? = null
                 try {
                     val authSuccess = session.respondAgentSession()
                     if (authSuccess) {
                         _serviceState.value = AgentServiceState.SESSION_ACTIVE
+                        android.util.Log.i("AgentService", "Mutual authentication succeeded. Session ESTABLISHED. State -> SESSION_ACTIVE")
 
                         // Launch Heartbeat / Liveness watchdog
                         watchdogJob = serviceScope.launch {
                             while (isActive && session.isEstablished) {
                                 kotlinx.coroutines.delay(AuthenticatedSessionManager.HEARTBEAT_INTERVAL_MS)
+                                if (!isActive || !session.isEstablished) break
                                 if (session.isLivenessExpired(AuthenticatedSessionManager.HEARTBEAT_TIMEOUT_MS)) {
-                                    android.util.Log.w("AgentService", "Session liveness expired! Closing session.")
+                                    android.util.Log.w("AgentService", "Session liveness expired! No heartbeat for > ${AuthenticatedSessionManager.HEARTBEAT_TIMEOUT_MS}ms. Closing session.")
                                     session.close("Heartbeat timeout")
                                     break
                                 }
@@ -137,6 +145,8 @@ class AgentForegroundService : Service() {
                                     if (header.type == FrameConstants.TYPE_HEARTBEAT_PING) {
                                         val jsonStr = String(payload, Charsets.UTF_8)
                                         val ping = kotlinx.serialization.json.Json.decodeFromString<com.personal.rc.protocol.model.HeartbeatPing>(jsonStr)
+                                        com.personal.rc.protocol.validator.MessageValidator.validateHeartbeatPing(ping)
+                                        android.util.Log.d("AgentService", "Received Heartbeat Ping (timestamp=${ping.timestampMs}), sending Pong...")
                                         session.sendHeartbeatPong(ping.timestampMs)
                                     }
                                 }
@@ -144,23 +154,55 @@ class AgentForegroundService : Service() {
                                     if (header.type == FrameConstants.TYPE_REKEY_REQUEST) {
                                         val jsonStr = String(payload, Charsets.UTF_8)
                                         val rekeyReq = kotlinx.serialization.json.Json.decodeFromString<com.personal.rc.protocol.model.RekeyRequest>(jsonStr)
+                                        android.util.Log.i("AgentService", "Received RekeyRequest from Controller. Handling rekey...")
                                         session.handleRekeyRequest(rekeyReq)
                                     }
                                 }
+                                FrameConstants.CATEGORY_KILL -> {
+                                    if (header.type == FrameConstants.TYPE_KILL_REQUEST) {
+                                        val jsonStr = String(payload, Charsets.UTF_8)
+                                        val killReq = kotlinx.serialization.json.Json.decodeFromString<com.personal.rc.protocol.model.KillRequest>(jsonStr)
+                                        com.personal.rc.protocol.validator.MessageValidator.validateKillRequest(killReq)
+
+                                        val pinnedPeerKey = trustStore.getPinnedPeerPublicKey()
+                                        if (pinnedPeerKey != null) {
+                                            val killPayloadBytes = "KILL_REQUEST:${killReq.sessionNonce}:${killReq.timestampMs}:${killReq.tier}".toByteArray(Charsets.UTF_8)
+                                            val sigBytes = android.util.Base64.decode(killReq.controllerSignature, android.util.Base64.NO_WRAP)
+                                            val isSigValid = com.personal.rc.crypto.ec.Ed25519Signer.verify(pinnedPeerKey, killPayloadBytes, sigBytes)
+                                            if (isSigValid) {
+                                                android.util.Log.w("AgentService", "EMERGENCY KILL SWITCH ACTIVATED! Wiping all trust store keys.")
+                                                trustStore.wipeAll()
+                                                session.close("Emergency Kill Switch Activated")
+                                                _serviceState.value = AgentServiceState.PAIRING_MODE
+                                                break
+                                            } else {
+                                                android.util.Log.e("AgentService", "Invalid KillRequest signature! Command rejected.")
+                                            }
+                                        }
+                                    }
+                                }
                                 FrameConstants.CATEGORY_CLOSE -> {
-                                    android.util.Log.i("AgentService", "Received SessionClose message. Closing session.")
+                                    android.util.Log.i("AgentService", "Received SessionClose message from Controller. Closing session.")
+                                    session.close("Received SessionClose")
                                     break
+                                }
+                                else -> {
+                                    android.util.Log.w("AgentService", "Unhandled message category: ${header.category}, type: ${header.type}")
                                 }
                             }
                         }
+                    } else {
+                        android.util.Log.w("AgentService", "Handshake response failed or rejected.")
                     }
                 } catch (e: Exception) {
-                    android.util.Log.e("AgentService", "Session error: ${e.message}", e)
+                    android.util.Log.i("AgentService", "Session loop ended: ${e.message}")
                     session.close("Session exception: ${e.message}")
                 } finally {
                     watchdogJob?.cancel()
                     session.close("Session loop ended")
-                    _serviceState.value = if (trustStore.isPaired()) AgentServiceState.READY_PAIRED else AgentServiceState.PAIRING_MODE
+                    val nextState = if (trustStore.isPaired()) AgentServiceState.READY_PAIRED else AgentServiceState.PAIRING_MODE
+                    _serviceState.value = nextState
+                    android.util.Log.i("AgentService", "Agent session teardown complete. State -> $nextState")
                 }
             }
         }

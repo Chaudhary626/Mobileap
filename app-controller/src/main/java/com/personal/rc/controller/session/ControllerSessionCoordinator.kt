@@ -51,15 +51,20 @@ class ControllerSessionCoordinator(
     private var sasConfirmationCallback: ((Boolean) -> Unit)? = null
     private var sessionJob: Job? = null
 
+    private val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+
     fun startDiscovery() {
+        android.util.Log.i("ControllerCoordinator", "Starting NSD discovery for Agent...")
         _controllerState.value = ControllerState.SEARCHING_AGENT
         nsdDiscovery.startDiscovery { agent ->
+            android.util.Log.i("ControllerCoordinator", "Discovered Agent: ${agent.serviceName} at ${agent.host.hostAddress}:${agent.port}")
             _discoveredAgent.value = agent
             _controllerState.value = ControllerState.AGENT_FOUND
         }
     }
 
     fun stopDiscovery() {
+        android.util.Log.i("ControllerCoordinator", "Stopping NSD discovery")
         nsdDiscovery.stopDiscovery()
         if (_controllerState.value == ControllerState.SEARCHING_AGENT) {
             _controllerState.value = ControllerState.DISCONNECTED
@@ -72,6 +77,7 @@ class ControllerSessionCoordinator(
 
         scope.launch {
             try {
+                android.util.Log.i("ControllerCoordinator", "Starting pairing with Agent at ${agent.host.hostAddress}:${agent.port}")
                 val socket = tcpClient.connect(agent.host.hostAddress ?: "127.0.0.1", agent.port)
                 val success = pairingCoordinator.executePairing(socket) { sasCode ->
                     _activeSasCode.value = sasCode
@@ -84,11 +90,14 @@ class ControllerSessionCoordinator(
                 }
 
                 if (success) {
+                    android.util.Log.i("ControllerCoordinator", "Pairing succeeded! Pinned Agent identity.")
                     _controllerState.value = ControllerState.AGENT_FOUND
                 } else {
+                    android.util.Log.w("ControllerCoordinator", "Pairing failed.")
                     _controllerState.value = ControllerState.DISCONNECTED
                 }
             } catch (e: Exception) {
+                android.util.Log.e("ControllerCoordinator", "Pairing exception: ${e.message}", e)
                 _controllerState.value = ControllerState.DISCONNECTED
             }
         }
@@ -102,54 +111,103 @@ class ControllerSessionCoordinator(
 
     fun connectSession() {
         val agent = _discoveredAgent.value ?: return
-        if (!trustStore.isPaired()) return
+        if (!trustStore.isPaired()) {
+            android.util.Log.w("ControllerCoordinator", "Cannot connect session: device is not paired.")
+            return
+        }
 
         sessionJob?.cancel()
         sessionJob = scope.launch {
-            try {
-                val socket = tcpClient.connect(agent.host.hostAddress ?: "127.0.0.1", agent.port)
-                val session = AuthenticatedSessionManager(socket, trustStore)
-                val authSuccess = session.initiateControllerSession()
-                if (authSuccess) {
-                    activeSession = session
-                    _controllerState.value = ControllerState.SESSION_CONNECTED
+            var session: AuthenticatedSessionManager? = null
+            var heartbeatJob: Job? = null
+            var watchdogJob: Job? = null
 
-                    // Launch Heartbeat loop
-                    val heartbeatJob = launch {
-                        while (isActive && session.isEstablished) {
-                            delay(AuthenticatedSessionManager.HEARTBEAT_INTERVAL_MS)
-                            try {
-                                session.sendHeartbeatPing()
-                            } catch (e: Exception) {
+            try {
+                android.util.Log.i("ControllerCoordinator", "Connecting TCP socket to Agent at ${agent.host.hostAddress}:${agent.port}...")
+                val socket = tcpClient.connect(agent.host.hostAddress ?: "127.0.0.1", agent.port)
+                val activeSessionMgr = AuthenticatedSessionManager(socket, trustStore)
+                session = activeSessionMgr
+
+                val authSuccess = activeSessionMgr.initiateControllerSession()
+                if (!authSuccess) {
+                    android.util.Log.w("ControllerCoordinator", "Mutual authentication handshake failed.")
+                    activeSessionMgr.close("Handshake failed")
+                    _controllerState.value = ControllerState.DISCONNECTED
+                    return@launch
+                }
+
+                activeSession = activeSessionMgr
+                _controllerState.value = ControllerState.SESSION_CONNECTED
+                android.util.Log.i("ControllerCoordinator", "Session ESTABLISHED. Starting heartbeat and reader loops.")
+
+                // Launch Heartbeat Ping Loop
+                heartbeatJob = launch {
+                    var consecutiveFailures = 0
+                    while (isActive && activeSessionMgr.isEstablished) {
+                        delay(AuthenticatedSessionManager.HEARTBEAT_INTERVAL_MS)
+                        if (!isActive || !activeSessionMgr.isEstablished) break
+                        try {
+                            activeSessionMgr.sendHeartbeatPing()
+                            consecutiveFailures = 0
+                        } catch (e: Exception) {
+                            consecutiveFailures++
+                            android.util.Log.w("ControllerCoordinator", "Failed sending Heartbeat Ping (attempt $consecutiveFailures): ${e.message}")
+                            if (consecutiveFailures >= 3) {
+                                android.util.Log.e("ControllerCoordinator", "Heartbeat Ping consecutive failure limit reached. Closing session.")
+                                activeSessionMgr.close("Heartbeat send failure")
                                 break
                             }
                         }
                     }
+                }
 
-                    // Launch Reader loop
-                    try {
-                        while (isActive && session.isEstablished) {
-                            val (header, payload) = session.readMessage()
-                            when (header.category) {
-                                FrameConstants.CATEGORY_HEARTBEAT -> {
-                                    // Heartbeat pong received and validated
-                                }
-                                FrameConstants.CATEGORY_CLOSE -> {
-                                    break
-                                }
+                // Launch Liveness Watchdog Loop
+                watchdogJob = launch {
+                    while (isActive && activeSessionMgr.isEstablished) {
+                        delay(AuthenticatedSessionManager.HEARTBEAT_INTERVAL_MS)
+                        if (!isActive || !activeSessionMgr.isEstablished) break
+                        if (activeSessionMgr.isLivenessExpired(AuthenticatedSessionManager.HEARTBEAT_TIMEOUT_MS)) {
+                            android.util.Log.w("ControllerCoordinator", "Session liveness expired! No pong received for > ${AuthenticatedSessionManager.HEARTBEAT_TIMEOUT_MS}ms. Closing session.")
+                            activeSessionMgr.close("Heartbeat timeout")
+                            break
+                        }
+                    }
+                }
+
+                // Reader loop (blocks until frame received, error, or close)
+                while (isActive && activeSessionMgr.isEstablished) {
+                    val (header, payload) = activeSessionMgr.readMessage()
+                    when (header.category) {
+                        FrameConstants.CATEGORY_HEARTBEAT -> {
+                            if (header.type == FrameConstants.TYPE_HEARTBEAT_PONG) {
+                                val jsonStr = String(payload, Charsets.UTF_8)
+                                val pong = json.decodeFromString<com.personal.rc.protocol.model.HeartbeatPong>(jsonStr)
+                                com.personal.rc.protocol.validator.MessageValidator.validateHeartbeatPong(pong)
+                                android.util.Log.d("ControllerCoordinator", "Received valid Heartbeat Pong from Agent (echoed timestamp=${pong.echoTimestampMs})")
                             }
                         }
-                    } finally {
-                        heartbeatJob.cancel()
+                        FrameConstants.CATEGORY_CLOSE -> {
+                            android.util.Log.i("ControllerCoordinator", "Received SessionClose message from Agent. Closing session.")
+                            activeSessionMgr.close("Received SessionClose")
+                            break
+                        }
+                        FrameConstants.CATEGORY_AUTH -> {
+                            android.util.Log.d("ControllerCoordinator", "Received Auth frame type=${header.type}")
+                        }
+                        else -> {
+                            android.util.Log.w("ControllerCoordinator", "Received unhandled category=${header.category}, type=${header.type}")
+                        }
                     }
-                } else {
-                    session.close()
-                    _controllerState.value = ControllerState.DISCONNECTED
                 }
             } catch (e: Exception) {
-                _controllerState.value = ControllerState.DISCONNECTED
+                android.util.Log.i("ControllerCoordinator", "Session loop ended: ${e.message}")
             } finally {
-                disconnectSession()
+                heartbeatJob?.cancel()
+                watchdogJob?.cancel()
+                session?.close("Session teardown")
+                activeSession = null
+                _controllerState.value = ControllerState.DISCONNECTED
+                android.util.Log.i("ControllerCoordinator", "Controller session disconnected. State -> DISCONNECTED")
             }
         }
     }
@@ -175,6 +233,7 @@ class ControllerSessionCoordinator(
         )
 
         try {
+            android.util.Log.i("ControllerCoordinator", "Sending Emergency Kill Switch command (tier=$tier)...")
             session.sendMessage(
                 category = FrameConstants.CATEGORY_KILL,
                 type = FrameConstants.TYPE_KILL_REQUEST,
@@ -186,10 +245,11 @@ class ControllerSessionCoordinator(
     }
 
     fun disconnectSession() {
-        activeSession?.close()
-        activeSession = null
+        android.util.Log.i("ControllerCoordinator", "disconnectSession invoked")
         sessionJob?.cancel()
         sessionJob = null
+        activeSession?.close("User disconnect")
+        activeSession = null
         _controllerState.value = ControllerState.DISCONNECTED
     }
 }
