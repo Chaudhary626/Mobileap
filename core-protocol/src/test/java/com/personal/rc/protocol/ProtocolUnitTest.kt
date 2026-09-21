@@ -1,12 +1,15 @@
 package com.personal.rc.protocol
 
+import com.personal.rc.crypto.noise.NoiseCipherState
 import com.personal.rc.protocol.frame.FrameConstants
 import com.personal.rc.protocol.frame.ProtocolFrame
+import com.personal.rc.protocol.frame.ProtocolFrameCodec
 import com.personal.rc.protocol.frame.ProtocolHeader
 import com.personal.rc.protocol.model.ControlSwipe
 import com.personal.rc.protocol.model.ControlTap
 import com.personal.rc.protocol.model.ControlText
 import com.personal.rc.protocol.model.KillRequest
+import com.personal.rc.protocol.model.ScreenConfig
 import com.personal.rc.protocol.replay.SlidingWindowFilter
 import com.personal.rc.protocol.validator.MessageValidator
 import org.junit.Assert.assertArrayEquals
@@ -14,6 +17,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 
 class ProtocolUnitTest {
 
@@ -41,6 +46,73 @@ class ProtocolUnitTest {
         assertEquals(originalHeader.streamId, deserialized.streamId)
         assertEquals(originalHeader.payloadLength, deserialized.payloadLength)
         assertTrue(deserialized.isEncrypted)
+        assertFalse(deserialized.isHandshake)
+        assertFalse(deserialized.isEmergency)
+    }
+
+    @Test
+    fun testProtocolHeaderFlags() {
+        val header = ProtocolHeader(
+            category = FrameConstants.CATEGORY_HEARTBEAT,
+            type = FrameConstants.TYPE_HEARTBEAT_PING,
+            flags = (FrameConstants.FLAG_ENCRYPTED.toInt() or FrameConstants.FLAG_HANDSHAKE.toInt() or FrameConstants.FLAG_EMERGENCY.toInt()).toShort(),
+            sequenceNumber = 1L,
+            payloadLength = 0
+        )
+        assertTrue(header.isEncrypted)
+        assertTrue(header.isHandshake)
+        assertTrue(header.isEmergency)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testProtocolHeaderInvalidMagicBytes() {
+        val bytes = ByteArray(FrameConstants.HEADER_SIZE_BYTES)
+        bytes[0] = 0x00
+        bytes[1] = 0x00
+        ProtocolHeader.deserialize(bytes)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testProtocolHeaderUnsupportedVersion() {
+        val header = ProtocolHeader(
+            version = 99.toByte(),
+            category = FrameConstants.CATEGORY_CONTROL,
+            type = FrameConstants.TYPE_CONTROL_TAP,
+            sequenceNumber = 1L,
+            payloadLength = 10
+        )
+        val bytes = header.serialize()
+        ProtocolHeader.deserialize(bytes)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testProtocolHeaderControlPayloadOverflow() {
+        val header = ProtocolHeader(
+            category = FrameConstants.CATEGORY_CONTROL,
+            type = FrameConstants.TYPE_CONTROL_TAP,
+            sequenceNumber = 1L,
+            payloadLength = FrameConstants.MAX_CONTROL_PAYLOAD_SIZE + 1
+        )
+        val bytes = header.serialize()
+        ProtocolHeader.deserialize(bytes)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testProtocolHeaderMediaPayloadOverflow() {
+        val header = ProtocolHeader(
+            category = FrameConstants.CATEGORY_SCREEN,
+            type = FrameConstants.TYPE_SCREEN_FRAME,
+            sequenceNumber = 1L,
+            payloadLength = FrameConstants.MAX_MEDIA_PAYLOAD_SIZE + 1
+        )
+        val bytes = header.serialize()
+        ProtocolHeader.deserialize(bytes)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testProtocolHeaderBufferTooShort() {
+        val bytes = ByteArray(10)
+        ProtocolHeader.deserialize(bytes)
     }
 
     @Test
@@ -85,8 +157,79 @@ class ProtocolUnitTest {
         // Advance window far ahead (> 128)
         assertTrue(filter.checkAndAdd(200L))
 
-        // Old packet should be rejected
+        // Old packet behind window edge (< 200 - 127 = 73) should be rejected
         assertFalse(filter.checkAndAdd(5L))
+        assertFalse(filter.checkAndAdd(72L))
+    }
+
+    @Test
+    fun testSlidingWindowFilterBoundaryEdge() {
+        val filter = SlidingWindowFilter()
+        assertTrue(filter.checkAndAdd(1000L))
+
+        // Exactly at trailing edge: 1000 - 127 = 873 -> should be allowed once
+        assertTrue(filter.checkAndAdd(873L))
+        assertFalse(filter.checkAndAdd(873L)) // replay rejected
+
+        // One step behind trailing edge: 1000 - 128 = 872 -> rejected
+        assertFalse(filter.checkAndAdd(872L))
+    }
+
+    @Test
+    fun testProtocolFrameCodecStreamRoundtrip() {
+        val key = ByteArray(32) { (it + 10).toByte() }
+        val senderCipher = NoiseCipherState(key)
+        val receiverCipher = NoiseCipherState(key)
+
+        val codec = ProtocolFrameCodec()
+        val plaintext = "ACTION_PERFORM_SWIPE".toByteArray(Charsets.UTF_8)
+
+        val outputStream = ByteArrayOutputStream()
+        codec.writeEncryptedFrame(
+            outputStream = outputStream,
+            category = FrameConstants.CATEGORY_CONTROL,
+            type = FrameConstants.TYPE_CONTROL_SWIPE,
+            streamId = 0,
+            cipherState = senderCipher,
+            plaintextPayload = plaintext
+        )
+
+        val frameBytes = outputStream.toByteArray()
+        val inputStream = ByteArrayInputStream(frameBytes)
+
+        val (header, decryptedPayload) = codec.readDecryptedFrame(inputStream, receiverCipher)
+        assertEquals(FrameConstants.CATEGORY_CONTROL, header.category)
+        assertEquals(FrameConstants.TYPE_CONTROL_SWIPE, header.type)
+        assertEquals(0L, header.sequenceNumber)
+        assertArrayEquals(plaintext, decryptedPayload)
+    }
+
+    @Test(expected = SecurityException::class)
+    fun testProtocolFrameCodecReplayAttackThrowsSecurityException() {
+        val key = ByteArray(32) { (it + 10).toByte() }
+        val senderCipher = NoiseCipherState(key)
+        val receiverCipher = NoiseCipherState(key)
+
+        val codec = ProtocolFrameCodec()
+        val plaintext = "REPEATABLE_ACTION".toByteArray(Charsets.UTF_8)
+
+        val outputStream = ByteArrayOutputStream()
+        codec.writeEncryptedFrame(
+            outputStream = outputStream,
+            category = FrameConstants.CATEGORY_CONTROL,
+            type = FrameConstants.TYPE_CONTROL_TAP,
+            streamId = 0,
+            cipherState = senderCipher,
+            plaintextPayload = plaintext
+        )
+
+        val frameBytes = outputStream.toByteArray()
+
+        // First read succeeds
+        codec.readDecryptedFrame(ByteArrayInputStream(frameBytes), receiverCipher)
+
+        // Second read of the EXACT same frame sequence number must throw SecurityException
+        codec.readDecryptedFrame(ByteArrayInputStream(frameBytes), receiverCipher)
     }
 
     @Test
@@ -99,6 +242,9 @@ class ProtocolUnitTest {
 
         val validText = ControlText("Hello Android!")
         MessageValidator.validateText(validText)
+
+        val validConfig = ScreenConfig(1080, 2400, 420, 0)
+        MessageValidator.validateScreenConfig(validConfig)
 
         val validKill = KillRequest(
             controllerSignature = "SIG_BASE64_MOCK",
@@ -113,5 +259,73 @@ class ProtocolUnitTest {
     fun testTapOutOfBoundsValidator() {
         val invalidTap = ControlTap(1.5f, 0.5f)
         MessageValidator.validateTap(invalidTap)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testTapNegativeBoundsValidator() {
+        val invalidTap = ControlTap(-0.1f, 0.5f)
+        MessageValidator.validateTap(invalidTap)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testSwipeOutOfBoundsValidator() {
+        val invalidSwipe = ControlSwipe(0.0f, 1.2f, 0.5f, 0.5f, 200L)
+        MessageValidator.validateSwipe(invalidSwipe)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testSwipeDurationTooShortValidator() {
+        val invalidSwipe = ControlSwipe(0.0f, 0.0f, 0.5f, 0.5f, 5L)
+        MessageValidator.validateSwipe(invalidSwipe)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testSwipeDurationTooLongValidator() {
+        val invalidSwipe = ControlSwipe(0.0f, 0.0f, 0.5f, 0.5f, 10000L)
+        MessageValidator.validateSwipe(invalidSwipe)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testTextLengthLimitValidator() {
+        val longText = "A".repeat(1001)
+        MessageValidator.validateText(ControlText(longText))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testScreenConfigResolutionOutOfBounds() {
+        MessageValidator.validateScreenConfig(ScreenConfig(100, 100, 400, 0))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testKillRequestClockSkewTooHigh() {
+        val staleKill = KillRequest(
+            controllerSignature = "SIG_VALID",
+            sessionNonce = 1L,
+            timestampMs = System.currentTimeMillis() - 120_000L, // 2 minutes in past
+            tier = 1
+        )
+        MessageValidator.validateKillRequest(staleKill)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testKillRequestInvalidTier() {
+        val invalidKill = KillRequest(
+            controllerSignature = "SIG_VALID",
+            sessionNonce = 1L,
+            timestampMs = System.currentTimeMillis(),
+            tier = 99
+        )
+        MessageValidator.validateKillRequest(invalidKill)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testKillRequestMissingSignature() {
+        val noSigKill = KillRequest(
+            controllerSignature = "   ",
+            sessionNonce = 1L,
+            timestampMs = System.currentTimeMillis(),
+            tier = 1
+        )
+        MessageValidator.validateKillRequest(noSigKill)
     }
 }

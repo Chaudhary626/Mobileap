@@ -45,8 +45,24 @@ class AgentPairingCoordinator(
         socket: Socket,
         onSasGenerated: suspend (String) -> Boolean
     ): Boolean = withContext(Dispatchers.IO) {
+        if (trustStore.isPaired()) {
+            Log.w("PairingEngine", "Agent: Rejecting pairing request because Agent is already paired.")
+            SecurityAuditLogger.log(
+                SecurityEvent(
+                    eventType = SecurityEventType.PAIRING_FAILURE,
+                    severity = SecuritySeverity.WARNING,
+                    description = "Pairing attempt rejected: Agent is already paired to a Controller"
+                )
+            )
+            return@withContext false
+        }
+
+        socket.soTimeout = 30000 // 30-second handshake timeout
         val input = socket.getInputStream()
         val output = socket.getOutputStream()
+
+        var agentEphemeral: KeyPairData? = null
+        var sharedSecret: ByteArray? = null
 
         try {
             Log.d("PairingEngine", "Agent: Starting pairing handshake, waiting for PAIR_REQUEST...")
@@ -63,19 +79,25 @@ class AgentPairingCoordinator(
             val controllerIdPub = Base64.decode(pairRequest.controllerIdentityPubKey, Base64.NO_WRAP)
             val controllerNonce = Base64.decode(pairRequest.controllerNonce, Base64.NO_WRAP)
 
+            if (controllerEphPub.size != 32 || controllerIdPub.size != 32 || controllerNonce.size != 16) {
+                throw SecurityException("Invalid key or nonce lengths in PAIR_REQUEST")
+            }
+
             // 2. Generate Agent Ephemeral & Nonce
-            val agentEphemeral = X25519Agreement.generateKeyPair()
+            val eph = X25519Agreement.generateKeyPair()
+            agentEphemeral = eph
             val agentIdentity = trustStore.getOrCreateLocalIdentity()
             val agentNonce = ByteArray(16).apply { SecureRandom().nextBytes(this) }
 
             // 3. Compute Shared ECDH Secret & SAS Code
-            val sharedSecret = X25519Agreement.calculateSharedSecret(agentEphemeral.privateKey, controllerEphPub)
-            val sasCode = NoiseHandshakeEngine.computeSasCode(sharedSecret, controllerNonce, agentNonce)
+            val secret = X25519Agreement.calculateSharedSecret(eph.privateKey, controllerEphPub)
+            sharedSecret = secret
+            val sasCode = NoiseHandshakeEngine.computeSasCode(secret, controllerNonce, agentNonce)
             Log.d("PairingEngine", "Agent: Computed SAS code: $sasCode")
 
             // 4. Sign transcript with Agent Identity Key
             val transcript = NoiseHandshakeEngine.createPairingTranscript(
-                ephLocal = agentEphemeral.publicKey,
+                ephLocal = eph.publicKey,
                 ephRemote = controllerEphPub,
                 nonceLocal = agentNonce,
                 nonceRemote = controllerNonce
@@ -84,7 +106,7 @@ class AgentPairingCoordinator(
 
             // 5. Send PAIR_RESPONSE to Controller
             val pairResponse = PairResponse(
-                agentEphemeralPubKey = Base64.encodeToString(agentEphemeral.publicKey, Base64.NO_WRAP),
+                agentEphemeralPubKey = Base64.encodeToString(eph.publicKey, Base64.NO_WRAP),
                 agentIdentityPubKey = Base64.encodeToString(agentIdentity.publicKey, Base64.NO_WRAP),
                 agentNonce = Base64.encodeToString(agentNonce, Base64.NO_WRAP),
                 agentSignature = Base64.encodeToString(agentSig, Base64.NO_WRAP),
@@ -114,10 +136,14 @@ class AgentPairingCoordinator(
             val pairConfirm = json.decodeFromString<PairConfirm>(String(confirmPayload, Charsets.UTF_8))
             val controllerSig = Base64.decode(pairConfirm.controllerSignature, Base64.NO_WRAP)
 
+            if (controllerSig.size != 64) {
+                throw SecurityException("Invalid controller signature length")
+            }
+
             // 8. Verify Controller Signature
             val controllerTranscript = NoiseHandshakeEngine.createPairingTranscript(
                 ephLocal = controllerEphPub,
-                ephRemote = agentEphemeral.publicKey,
+                ephRemote = eph.publicKey,
                 nonceLocal = controllerNonce,
                 nonceRemote = agentNonce
             )
@@ -154,6 +180,9 @@ class AgentPairingCoordinator(
                 )
             )
             false
+        } finally {
+            agentEphemeral?.destroy()
+            sharedSecret?.fill(0)
         }
     }
 
@@ -204,18 +233,28 @@ class ControllerPairingCoordinator(
         socket: Socket,
         onSasGenerated: suspend (String) -> Boolean
     ): Boolean = withContext(Dispatchers.IO) {
+        if (trustStore.isPaired()) {
+            Log.w("PairingEngine", "Controller: Rejecting pairing attempt because Controller is already paired.")
+            return@withContext false
+        }
+
+        socket.soTimeout = 30000 // 30-second handshake timeout
         val input = socket.getInputStream()
         val output = socket.getOutputStream()
 
+        var controllerEphemeral: KeyPairData? = null
+        var sharedSecret: ByteArray? = null
+
         try {
             Log.d("PairingEngine", "Controller: Starting pairing handshake, generating ephemeral keys...")
-            val controllerEphemeral = X25519Agreement.generateKeyPair()
+            val eph = X25519Agreement.generateKeyPair()
+            controllerEphemeral = eph
             val controllerIdentity = trustStore.getOrCreateLocalIdentity()
             val controllerNonce = ByteArray(16).apply { SecureRandom().nextBytes(this) }
 
             // 1. Send PAIR_REQUEST to Agent
             val pairRequest = PairRequest(
-                controllerEphemeralPubKey = Base64.encodeToString(controllerEphemeral.publicKey, Base64.NO_WRAP),
+                controllerEphemeralPubKey = Base64.encodeToString(eph.publicKey, Base64.NO_WRAP),
                 controllerIdentityPubKey = Base64.encodeToString(controllerIdentity.publicKey, Base64.NO_WRAP),
                 controllerNonce = Base64.encodeToString(controllerNonce, Base64.NO_WRAP),
                 timestampMs = System.currentTimeMillis()
@@ -233,10 +272,14 @@ class ControllerPairingCoordinator(
             val agentNonce = Base64.decode(pairResponse.agentNonce, Base64.NO_WRAP)
             val agentSig = Base64.decode(pairResponse.agentSignature, Base64.NO_WRAP)
 
+            if (agentEphPub.size != 32 || agentIdPub.size != 32 || agentNonce.size != 16 || agentSig.size != 64) {
+                throw SecurityException("Invalid key, nonce, or signature lengths in PAIR_RESPONSE")
+            }
+
             // 3. Verify Agent Signature
             val agentTranscript = NoiseHandshakeEngine.createPairingTranscript(
                 ephLocal = agentEphPub,
-                ephRemote = controllerEphemeral.publicKey,
+                ephRemote = eph.publicKey,
                 nonceLocal = agentNonce,
                 nonceRemote = controllerNonce
             )
@@ -247,8 +290,9 @@ class ControllerPairingCoordinator(
             }
 
             // 4. Compute Shared ECDH Secret & SAS Code
-            val sharedSecret = X25519Agreement.calculateSharedSecret(controllerEphemeral.privateKey, agentEphPub)
-            val sasCode = NoiseHandshakeEngine.computeSasCode(sharedSecret, controllerNonce, agentNonce)
+            val secret = X25519Agreement.calculateSharedSecret(eph.privateKey, agentEphPub)
+            sharedSecret = secret
+            val sasCode = NoiseHandshakeEngine.computeSasCode(secret, controllerNonce, agentNonce)
             Log.d("PairingEngine", "Controller: Computed SAS code: $sasCode")
 
             // 5. Present SAS code to user for confirmation
@@ -260,7 +304,7 @@ class ControllerPairingCoordinator(
 
             // 6. Sign Controller Transcript
             val controllerTranscript = NoiseHandshakeEngine.createPairingTranscript(
-                ephLocal = controllerEphemeral.publicKey,
+                ephLocal = eph.publicKey,
                 ephRemote = agentEphPub,
                 nonceLocal = controllerNonce,
                 nonceRemote = agentNonce
@@ -290,6 +334,9 @@ class ControllerPairingCoordinator(
         } catch (e: Exception) {
             Log.e("PairingEngine", "Controller: Pairing failed with exception: ${e.message}", e)
             false
+        } finally {
+            controllerEphemeral?.destroy()
+            sharedSecret?.fill(0)
         }
     }
 
