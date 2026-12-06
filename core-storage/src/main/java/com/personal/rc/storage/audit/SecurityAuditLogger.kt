@@ -22,7 +22,8 @@ enum class SecurityEventType {
     INVALID_PACKET_CORRUPTED,
     KILL_SWITCH_TRIGGERED,
     SESSION_EXPIRED,
-    RATE_LIMITED
+    RATE_LIMITED,
+    ACCESSIBILITY_SERVICE_DISABLED
 }
 
 data class SecurityEvent(

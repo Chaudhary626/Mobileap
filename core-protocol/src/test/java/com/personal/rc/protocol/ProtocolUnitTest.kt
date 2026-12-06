@@ -5,13 +5,19 @@ import com.personal.rc.protocol.frame.FrameConstants
 import com.personal.rc.protocol.frame.ProtocolFrame
 import com.personal.rc.protocol.frame.ProtocolFrameCodec
 import com.personal.rc.protocol.frame.ProtocolHeader
+import com.personal.rc.protocol.model.ControlGlobalAction
+import com.personal.rc.protocol.model.ControlKey
 import com.personal.rc.protocol.model.ControlSwipe
 import com.personal.rc.protocol.model.ControlTap
 import com.personal.rc.protocol.model.ControlText
 import com.personal.rc.protocol.model.KillRequest
+import com.personal.rc.protocol.model.ProtocolMessage
 import com.personal.rc.protocol.model.ScreenConfig
+import com.personal.rc.protocol.model.ScreenStreamControl
 import com.personal.rc.protocol.replay.SlidingWindowFilter
 import com.personal.rc.protocol.validator.MessageValidator
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -337,26 +343,129 @@ class ProtocolUnitTest {
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SYSTEM, 1)
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_KILL, FrameConstants.TYPE_KILL_REQUEST)
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_CLOSE, FrameConstants.TYPE_SESSION_CLOSE)
-    }
 
-    @Test(expected = SecurityException::class)
-    fun testMessageAuthorizerRejectsControlCategoryInPhase2() {
+        // Unlocked Control types
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_CONTROL, FrameConstants.TYPE_CONTROL_TAP)
-    }
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_CONTROL, FrameConstants.TYPE_CONTROL_SWIPE)
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_CONTROL, FrameConstants.TYPE_CONTROL_KEY)
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_CONTROL, FrameConstants.TYPE_CONTROL_TEXT)
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_CONTROL, FrameConstants.TYPE_CONTROL_GLOBAL_ACTION)
 
-    @Test(expected = SecurityException::class)
-    fun testMessageAuthorizerRejectsScreenCategoryInPhase2() {
+        // Unlocked Screen types
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_SCREEN_CONFIG)
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_SCREEN_FRAME)
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_SCREEN_CONTROL)
     }
 
     @Test(expected = SecurityException::class)
-    fun testMessageAuthorizerRejectsMediaCategoryInPhase2() {
+    fun testMessageAuthorizerRejectsUnknownControlType() {
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_CONTROL, 99.toByte())
+    }
+
+    @Test(expected = SecurityException::class)
+    fun testMessageAuthorizerRejectsUnknownScreenType() {
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, 99.toByte())
+    }
+
+    @Test(expected = SecurityException::class)
+    fun testMessageAuthorizerRejectsMediaCategory() {
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_MEDIA, 1)
     }
 
     @Test(expected = SecurityException::class)
-    fun testMessageAuthorizerRejectsFileCategoryInPhase2() {
+    fun testMessageAuthorizerRejectsFileCategory() {
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_FILE, 1)
+    }
+
+    @Test
+    fun testControlKeyValidationPasses() {
+        MessageValidator.validateKey(ControlKey(0))
+        MessageValidator.validateKey(ControlKey(4)) // KEYCODE_BACK
+        MessageValidator.validateKey(ControlKey(350))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testControlKeyNegativeRejected() {
+        MessageValidator.validateKey(ControlKey(-1))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testControlKeyOutOfRangeRejected() {
+        MessageValidator.validateKey(ControlKey(351))
+    }
+
+    @Test
+    fun testControlGlobalActionValidationPasses() {
+        MessageValidator.validateGlobalAction(ControlGlobalAction(ControlGlobalAction.ACTION_BACK))
+        MessageValidator.validateGlobalAction(ControlGlobalAction(ControlGlobalAction.ACTION_HOME))
+        MessageValidator.validateGlobalAction(ControlGlobalAction(ControlGlobalAction.ACTION_RECENTS))
+        MessageValidator.validateGlobalAction(ControlGlobalAction(ControlGlobalAction.ACTION_NOTIFICATIONS))
+        MessageValidator.validateGlobalAction(ControlGlobalAction(ControlGlobalAction.ACTION_LOCK_SCREEN))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testControlGlobalActionUnsupportedRejected() {
+        MessageValidator.validateGlobalAction(ControlGlobalAction(99))
+    }
+
+    @Test
+    fun testScreenStreamControlValidationPasses() {
+        MessageValidator.validateScreenStreamControl(ScreenStreamControl(start = true))
+        MessageValidator.validateScreenStreamControl(
+            ScreenStreamControl(start = false, maxFps = 60, bitrateBps = 5_000_000, scale = 1.0f)
+        )
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testScreenStreamControlInvalidFpsRejected() {
+        MessageValidator.validateScreenStreamControl(ScreenStreamControl(start = true, maxFps = 0))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testScreenStreamControlInvalidBitrateRejected() {
+        MessageValidator.validateScreenStreamControl(ScreenStreamControl(start = true, bitrateBps = 50_000))
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testScreenStreamControlInvalidScaleRejected() {
+        MessageValidator.validateScreenStreamControl(ScreenStreamControl(start = true, scale = 1.5f))
+    }
+
+    @Test(expected = SecurityException::class)
+    fun testProtocolFrameCodecRejectsUnencryptedFrameInSession() {
+        val key = ByteArray(32) { (it + 10).toByte() }
+        val receiverCipher = NoiseCipherState(key)
+        val codec = ProtocolFrameCodec()
+
+        val payload = "UNENCRYPTED_ATTACK".toByteArray(Charsets.UTF_8)
+        val header = ProtocolHeader(
+            category = FrameConstants.CATEGORY_CONTROL,
+            type = FrameConstants.TYPE_CONTROL_TAP,
+            flags = 0, // FLAG_ENCRYPTED is NOT set
+            sequenceNumber = 0L,
+            payloadLength = payload.size
+        )
+        val frameBytes = ProtocolFrame(header, payload).toByteArray()
+
+        codec.readDecryptedFrame(ByteArrayInputStream(frameBytes), receiverCipher)
+    }
+
+    @Test
+    fun testControlGlobalActionAndScreenStreamControlSerializationRoundtrip() {
+        val json = Json { ignoreUnknownKeys = true }
+
+        val actionMsg: ProtocolMessage = ControlGlobalAction(ControlGlobalAction.ACTION_HOME)
+        val encodedAction = json.encodeToString(actionMsg)
+        val decodedAction = json.decodeFromString<ControlGlobalAction>(encodedAction)
+        assertEquals(ControlGlobalAction.ACTION_HOME, decodedAction.action)
+
+        val streamMsg: ProtocolMessage = ScreenStreamControl(start = true, maxFps = 30, bitrateBps = 2_000_000, scale = 0.75f)
+        val encodedStream = json.encodeToString(streamMsg)
+        val decodedStream = json.decodeFromString<ScreenStreamControl>(encodedStream)
+        assertEquals(true, decodedStream.start)
+        assertEquals(30, decodedStream.maxFps)
+        assertEquals(2_000_000, decodedStream.bitrateBps)
+        assertEquals(0.75f, decodedStream.scale)
     }
 
     @Test

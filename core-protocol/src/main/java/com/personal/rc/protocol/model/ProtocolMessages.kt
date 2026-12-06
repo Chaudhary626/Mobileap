@@ -116,6 +116,26 @@ data class ControlText(
     val text: String
 ) : ProtocolMessage
 
+@Serializable
+data class ControlGlobalAction(
+    val action: Int // Back=1, Home=2, Recents=3, Notifications=4, LockScreen=8
+) : ProtocolMessage {
+    companion object {
+        const val ACTION_BACK = 1
+        const val ACTION_HOME = 2
+        const val ACTION_RECENTS = 3
+        const val ACTION_NOTIFICATIONS = 4
+        const val ACTION_LOCK_SCREEN = 8
+        val ALLOWED_ACTIONS = setOf(
+            ACTION_BACK,
+            ACTION_HOME,
+            ACTION_RECENTS,
+            ACTION_NOTIFICATIONS,
+            ACTION_LOCK_SCREEN
+        )
+    }
+}
+
 // ---------------------- SCREEN STREAMING ----------------------
 
 @Serializable
@@ -124,6 +144,14 @@ data class ScreenConfig(
     val height: Int,
     val dpi: Int,
     val orientation: Int
+) : ProtocolMessage
+
+@Serializable
+data class ScreenStreamControl(
+    val start: Boolean,
+    val maxFps: Int = 20,
+    val bitrateBps: Int = 1_500_000,
+    val scale: Float = 0.5f
 ) : ProtocolMessage
 
 // ---------------------- EMERGENCY / KILL SWITCH ----------------------

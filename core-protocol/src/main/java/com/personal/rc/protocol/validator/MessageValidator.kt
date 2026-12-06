@@ -3,6 +3,8 @@ package com.personal.rc.protocol.validator
 import com.personal.rc.protocol.frame.FrameConstants
 import com.personal.rc.protocol.model.AuthHandshakeInit
 import com.personal.rc.protocol.model.AuthHandshakeResponse
+import com.personal.rc.protocol.model.ControlGlobalAction
+import com.personal.rc.protocol.model.ControlKey
 import com.personal.rc.protocol.model.ControlSwipe
 import com.personal.rc.protocol.model.ControlTap
 import com.personal.rc.protocol.model.ControlText
@@ -12,6 +14,7 @@ import com.personal.rc.protocol.model.KillRequest
 import com.personal.rc.protocol.model.RekeyRequest
 import com.personal.rc.protocol.model.RekeyResponse
 import com.personal.rc.protocol.model.ScreenConfig
+import com.personal.rc.protocol.model.ScreenStreamControl
 import com.personal.rc.protocol.model.TransportErrorMessage
 
 /**
@@ -23,8 +26,9 @@ object MessageValidator {
     private const val MAX_TEXT_LENGTH = 1_000
 
     /**
-     * Enforces Phase 2 message authorization policy.
-     * Rejects all Phase 3+ commands (taps, swipes, screen streaming, media, file transfer).
+     * Enforces message category and type authorization policy.
+     * Allows Phase 1 & 2 transport/session categories plus MVP control and screen categories.
+     * Rejects unimplemented media/file categories and unknown types.
      */
     fun authorizeCategoryAndType(category: Byte, type: Byte) {
         when (category) {
@@ -36,8 +40,32 @@ object MessageValidator {
             FrameConstants.CATEGORY_CLOSE -> {
                 // Allowed Phase 1 & 2 transport/session categories
             }
-            FrameConstants.CATEGORY_CONTROL,
-            FrameConstants.CATEGORY_SCREEN,
+            FrameConstants.CATEGORY_CONTROL -> {
+                when (type) {
+                    FrameConstants.TYPE_CONTROL_TAP,
+                    FrameConstants.TYPE_CONTROL_SWIPE,
+                    FrameConstants.TYPE_CONTROL_KEY,
+                    FrameConstants.TYPE_CONTROL_TEXT,
+                    FrameConstants.TYPE_CONTROL_GLOBAL_ACTION -> {
+                        // Allowed control input types
+                    }
+                    else -> {
+                        throw SecurityException("Unauthorized control message type: $type")
+                    }
+                }
+            }
+            FrameConstants.CATEGORY_SCREEN -> {
+                when (type) {
+                    FrameConstants.TYPE_SCREEN_CONFIG,
+                    FrameConstants.TYPE_SCREEN_FRAME,
+                    FrameConstants.TYPE_SCREEN_CONTROL -> {
+                        // Allowed screen streaming types
+                    }
+                    else -> {
+                        throw SecurityException("Unauthorized screen message type: $type")
+                    }
+                }
+            }
             FrameConstants.CATEGORY_MEDIA,
             FrameConstants.CATEGORY_FILE -> {
                 throw SecurityException("Unauthorized Phase 3+ message category rejected by transport: $category")
@@ -107,10 +135,28 @@ object MessageValidator {
         require(text.text.length <= MAX_TEXT_LENGTH) { "ControlText exceeds maximum allowed length: ${text.text.length}" }
     }
 
+    fun validateKey(key: ControlKey) {
+        require(key.keyCode in 0..350) { "ControlKey keyCode out of bounds: ${key.keyCode}" }
+    }
+
+    fun validateGlobalAction(globalAction: ControlGlobalAction) {
+        require(globalAction.action in ControlGlobalAction.ALLOWED_ACTIONS) {
+            "Unsupported ControlGlobalAction: ${globalAction.action}"
+        }
+    }
+
     fun validateScreenConfig(config: ScreenConfig) {
         require(config.width in 240..3840) { "Screen width out of bounds: ${config.width}" }
         require(config.height in 240..3840) { "Screen height out of bounds: ${config.height}" }
         require(config.dpi in 100..800) { "Screen DPI out of bounds: ${config.dpi}" }
+    }
+
+    fun validateScreenStreamControl(ctrl: ScreenStreamControl) {
+        require(ctrl.maxFps in 1..60) { "ScreenStreamControl maxFps out of bounds: ${ctrl.maxFps}" }
+        require(ctrl.bitrateBps in 100_000..20_000_000) {
+            "ScreenStreamControl bitrateBps out of bounds: ${ctrl.bitrateBps}"
+        }
+        require(ctrl.scale in 0.1f..1.0f) { "ScreenStreamControl scale out of bounds: ${ctrl.scale}" }
     }
 
     fun validateKillRequest(kill: KillRequest) {

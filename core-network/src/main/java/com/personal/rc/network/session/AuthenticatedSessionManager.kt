@@ -2,6 +2,7 @@ package com.personal.rc.network.session
 
 import android.util.Base64
 import android.util.Log
+import com.personal.rc.crypto.CryptoConstants
 import com.personal.rc.crypto.ec.Ed25519Signer
 import com.personal.rc.crypto.ec.X25519Agreement
 import com.personal.rc.crypto.model.KeyPairData
@@ -13,22 +14,41 @@ import com.personal.rc.protocol.frame.ProtocolFrameCodec
 import com.personal.rc.protocol.frame.ProtocolHeader
 import com.personal.rc.protocol.model.AuthHandshakeInit
 import com.personal.rc.protocol.model.AuthHandshakeResponse
+import com.personal.rc.protocol.model.ControlGlobalAction
+import com.personal.rc.protocol.model.ControlKey
+import com.personal.rc.protocol.model.ControlSwipe
+import com.personal.rc.protocol.model.ControlTap
+import com.personal.rc.protocol.model.ControlText
 import com.personal.rc.protocol.model.HeartbeatPing
 import com.personal.rc.protocol.model.HeartbeatPong
+import com.personal.rc.protocol.model.KillRequest
 import com.personal.rc.protocol.model.ProtocolMessage
 import com.personal.rc.protocol.model.RekeyRequest
 import com.personal.rc.protocol.model.RekeyResponse
+import com.personal.rc.protocol.model.ScreenConfig
+import com.personal.rc.protocol.model.ScreenStreamControl
 import com.personal.rc.protocol.model.SessionClose
+import com.personal.rc.protocol.model.TransportErrorMessage
 import com.personal.rc.protocol.validator.MessageValidator
 import com.personal.rc.storage.TrustStore
 import com.personal.rc.storage.audit.SecurityAuditLogger
 import com.personal.rc.storage.audit.SecurityEvent
 import com.personal.rc.storage.audit.SecurityEventType
 import com.personal.rc.storage.audit.SecuritySeverity
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -37,6 +57,31 @@ import kotlinx.serialization.json.Json
 import java.net.Socket
 import java.security.SecureRandom
 import java.util.concurrent.atomic.AtomicInteger
+
+sealed class IncomingSessionEvent {
+    data class DecodedMessage(
+        val header: ProtocolHeader,
+        val message: ProtocolMessage
+    ) : IncomingSessionEvent()
+
+    data class RawBinaryFrame(
+        val header: ProtocolHeader,
+        val payload: ByteArray
+    ) : IncomingSessionEvent() {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (javaClass != other?.javaClass) return false
+            other as RawBinaryFrame
+            return header == other.header && payload.contentEquals(other.payload)
+        }
+
+        override fun hashCode(): Int {
+            var result = header.hashCode()
+            result = 31 * result + payload.contentHashCode()
+            return result
+        }
+    }
+}
 
 /**
  * Manages an authenticated, end-to-end encrypted session using Noise_IKpsk2,
@@ -59,6 +104,26 @@ class AuthenticatedSessionManager(
     val transportState: StateFlow<TransportState> = _transportState.asStateFlow()
 
     private val writeMutex = Mutex()
+    private val videoSendScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val videoFrameChannel = Channel<ByteArray>(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private var videoSenderJob: Job? = null
+
+    private val _incomingVideoFrames = MutableSharedFlow<ByteArray>(
+        replay = 0,
+        extraBufferCapacity = 4,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val incomingVideoFrames: SharedFlow<ByteArray> = _incomingVideoFrames.asSharedFlow()
+
+    private val _incomingMessages = MutableSharedFlow<Pair<ProtocolHeader, ProtocolMessage>>(
+        replay = 0,
+        extraBufferCapacity = 32
+    )
+    val incomingMessages: SharedFlow<Pair<ProtocolHeader, ProtocolMessage>> = _incomingMessages.asSharedFlow()
+
+    @Volatile
+    var onRawBinaryFrame: ((ProtocolHeader, ByteArray) -> Unit)? = null
+
     private var txCipherState: NoiseCipherState? = null
     private var rxCipherState: NoiseCipherState? = null
 
@@ -162,6 +227,7 @@ class AuthenticatedSessionManager(
             socket.soTimeout = 0
             lastReceivedMessageTime = System.currentTimeMillis()
             _transportState.value = TransportState.ESTABLISHED
+            startVideoSenderLoop()
 
             SecurityAuditLogger.log(
                 SecurityEvent(
@@ -276,6 +342,7 @@ class AuthenticatedSessionManager(
             socket.soTimeout = 0
             lastReceivedMessageTime = System.currentTimeMillis()
             _transportState.value = TransportState.ESTABLISHED
+            startVideoSenderLoop()
 
             SecurityAuditLogger.log(
                 SecurityEvent(
@@ -305,29 +372,130 @@ class AuthenticatedSessionManager(
     }
 
     /**
-     * Sends an encrypted and authenticated protocol message over the active transport.
+     * Sends a raw binary frame encrypted and authenticated over the active transport.
      */
-    suspend fun sendMessage(category: Byte, type: Byte, message: ProtocolMessage) = withContext(Dispatchers.IO) {
+    suspend fun sendRawFrame(
+        category: Byte,
+        type: Byte,
+        streamId: Int = 0,
+        rawPayload: ByteArray
+    ) = withContext(Dispatchers.IO) {
         val state = _transportState.value
         if (state != TransportState.ESTABLISHED && state != TransportState.REKEYING) {
-            throw IllegalStateException("Cannot send message in state: $state")
+            throw IllegalStateException("Cannot send frame in state: $state")
         }
 
-        // Enforce Phase 2 message authorization
         MessageValidator.authorizeCategoryAndType(category, type)
 
+        val maxFrameSize = if (category == FrameConstants.CATEGORY_SCREEN || category == FrameConstants.CATEGORY_MEDIA) {
+            FrameConstants.MAX_MEDIA_PAYLOAD_SIZE
+        } else {
+            FrameConstants.MAX_CONTROL_PAYLOAD_SIZE
+        }
+        val maxPlaintextSize = maxFrameSize - CryptoConstants.MAC_SIZE_BYTES
+        require(rawPayload.size <= maxPlaintextSize) {
+            "Raw payload size ${rawPayload.size} exceeds max plaintext limit $maxPlaintextSize for category $category"
+        }
+
         val tx = txCipherState ?: throw IllegalStateException("Tx cipher state not initialized")
-        val jsonPayload = json.encodeToString(message).toByteArray(Charsets.UTF_8)
 
         writeMutex.withLock {
             codec.writeEncryptedFrame(
                 outputStream = socket.getOutputStream(),
                 category = category,
                 type = type,
-                streamId = 0,
+                streamId = streamId,
                 cipherState = tx,
-                plaintextPayload = jsonPayload
+                plaintextPayload = rawPayload
             )
+        }
+    }
+
+    /**
+     * Sends an encrypted and authenticated protocol message over the active transport.
+     */
+    suspend fun sendMessage(category: Byte, type: Byte, message: ProtocolMessage) {
+        val jsonPayload = json.encodeToString(message).toByteArray(Charsets.UTF_8)
+        sendRawFrame(
+            category = category,
+            type = type,
+            streamId = 0,
+            rawPayload = jsonPayload
+        )
+    }
+
+    /**
+     * Non-blocking bounded video frame sender that drops stale queued frames on slow networks
+     * so control gestures and heartbeats are never blocked.
+     */
+    fun trySendVideoFrame(rawPayload: ByteArray): Boolean {
+        if (!isEstablished) return false
+        return videoFrameChannel.trySend(rawPayload).isSuccess
+    }
+
+    private fun startVideoSenderLoop() {
+        videoSenderJob?.cancel()
+        videoSenderJob = videoSendScope.launch {
+            for (frameBytes in videoFrameChannel) {
+                if (!isEstablished) break
+                try {
+                    sendRawFrame(
+                        category = FrameConstants.CATEGORY_SCREEN,
+                        type = FrameConstants.TYPE_SCREEN_FRAME,
+                        streamId = 1,
+                        rawPayload = frameBytes
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed sending queued video frame: ${e.message}")
+                    if (!isEstablished) break
+                }
+            }
+        }
+    }
+
+    /**
+     * Decodes a decrypted JSON payload into a typed ProtocolMessage, or returns null for raw binary/unknown frames.
+     */
+    fun decodeMessage(header: ProtocolHeader, payload: ByteArray): ProtocolMessage? {
+        if (header.category == FrameConstants.CATEGORY_SCREEN && header.type == FrameConstants.TYPE_SCREEN_FRAME) {
+            return null
+        }
+
+        val jsonStr = String(payload, Charsets.UTF_8)
+        return when (header.category) {
+            FrameConstants.CATEGORY_HEARTBEAT -> when (header.type) {
+                FrameConstants.TYPE_HEARTBEAT_PING -> json.decodeFromString<HeartbeatPing>(jsonStr)
+                FrameConstants.TYPE_HEARTBEAT_PONG -> json.decodeFromString<HeartbeatPong>(jsonStr)
+                else -> null
+            }
+            FrameConstants.CATEGORY_AUTH -> when (header.type) {
+                FrameConstants.TYPE_REKEY_REQUEST -> json.decodeFromString<RekeyRequest>(jsonStr)
+                FrameConstants.TYPE_REKEY_RESPONSE -> json.decodeFromString<RekeyResponse>(jsonStr)
+                FrameConstants.TYPE_TRANSPORT_ERROR -> json.decodeFromString<TransportErrorMessage>(jsonStr)
+                else -> null
+            }
+            FrameConstants.CATEGORY_CONTROL -> when (header.type) {
+                FrameConstants.TYPE_CONTROL_TAP -> json.decodeFromString<ControlTap>(jsonStr)
+                FrameConstants.TYPE_CONTROL_SWIPE -> json.decodeFromString<ControlSwipe>(jsonStr)
+                FrameConstants.TYPE_CONTROL_KEY -> json.decodeFromString<ControlKey>(jsonStr)
+                FrameConstants.TYPE_CONTROL_TEXT -> json.decodeFromString<ControlText>(jsonStr)
+                FrameConstants.TYPE_CONTROL_GLOBAL_ACTION -> json.decodeFromString<ControlGlobalAction>(jsonStr)
+                else -> null
+            }
+            FrameConstants.CATEGORY_SCREEN -> when (header.type) {
+                FrameConstants.TYPE_SCREEN_CONFIG -> json.decodeFromString<ScreenConfig>(jsonStr)
+                FrameConstants.TYPE_SCREEN_CONTROL -> json.decodeFromString<ScreenStreamControl>(jsonStr)
+                else -> null
+            }
+            FrameConstants.CATEGORY_KILL -> when (header.type) {
+                FrameConstants.TYPE_KILL_REQUEST -> json.decodeFromString<KillRequest>(jsonStr)
+                else -> null
+            }
+            FrameConstants.CATEGORY_CLOSE -> when (header.type) {
+                FrameConstants.TYPE_SESSION_CLOSE -> json.decodeFromString<SessionClose>(jsonStr)
+                else -> null
+            }
+            else -> null
         }
     }
 
@@ -340,10 +508,43 @@ class AuthenticatedSessionManager(
 
         lastReceivedMessageTime = System.currentTimeMillis()
 
-        // Enforce Phase 2 message authorization
+        // Enforce message authorization
         MessageValidator.authorizeCategoryAndType(header.category, header.type)
 
+        if (header.category == FrameConstants.CATEGORY_SCREEN && header.type == FrameConstants.TYPE_SCREEN_FRAME) {
+            onRawBinaryFrame?.invoke(header, payload)
+            _incomingVideoFrames.tryEmit(payload)
+        } else {
+            try {
+                decodeMessage(header, payload)?.let { decoded ->
+                    _incomingMessages.tryEmit(header to decoded)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Non-JSON or undecodable payload for ${header.category}/${header.type}: ${e.message}")
+            }
+        }
+
         Pair(header, payload)
+    }
+
+    /**
+     * Reads the next incoming encrypted frame and classifies it as either a RawBinaryFrame or DecodedMessage.
+     */
+    suspend fun readIncomingEvent(): IncomingSessionEvent {
+        val (header, payload) = readMessage()
+        if (header.category == FrameConstants.CATEGORY_SCREEN && header.type == FrameConstants.TYPE_SCREEN_FRAME) {
+            return IncomingSessionEvent.RawBinaryFrame(header, payload)
+        }
+        val decoded = try {
+            decodeMessage(header, payload)
+        } catch (_: Exception) {
+            null
+        }
+        return if (decoded != null) {
+            IncomingSessionEvent.DecodedMessage(header, decoded)
+        } else {
+            IncomingSessionEvent.RawBinaryFrame(header, payload)
+        }
     }
 
     /**
@@ -549,6 +750,11 @@ class AuthenticatedSessionManager(
         if (isClosed) return
         isClosed = true
         _transportState.value = TransportState.CLOSING
+
+        videoFrameChannel.close()
+        videoSenderJob?.cancel()
+        videoSenderJob = null
+        videoSendScope.cancel()
 
         txCipherState?.destroy()
         rxCipherState?.destroy()

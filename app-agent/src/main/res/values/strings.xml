@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">RC Agent</string>
+    <string name="accessibility_service_label">RC Agent Remote Input</string>
+    <string name="accessibility_service_description">Enables authenticated remote touch, swipe, key, and navigation control from your paired Controller device.</string>
 </resources>

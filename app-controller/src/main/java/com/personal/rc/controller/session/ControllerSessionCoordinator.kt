@@ -8,18 +8,36 @@ import com.personal.rc.network.discovery.NsdDiscovery
 import com.personal.rc.network.session.AuthenticatedSessionManager
 import com.personal.rc.network.session.ControllerPairingCoordinator
 import com.personal.rc.network.socket.SecureTcpClient
+import com.personal.rc.network.socket.SecureTcpServer
 import com.personal.rc.protocol.frame.FrameConstants
+import com.personal.rc.protocol.model.ControlGlobalAction
+import com.personal.rc.protocol.model.ControlKey
+import com.personal.rc.protocol.model.ControlSwipe
+import com.personal.rc.protocol.model.ControlTap
+import com.personal.rc.protocol.model.ControlText
+import com.personal.rc.protocol.model.HeartbeatPong
 import com.personal.rc.protocol.model.KillRequest
+import com.personal.rc.protocol.model.ScreenConfig
+import com.personal.rc.protocol.model.ScreenStreamControl
+import com.personal.rc.protocol.model.SessionClose
+import com.personal.rc.protocol.validator.MessageValidator
 import com.personal.rc.storage.TrustStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.net.Socket
+import kotlinx.coroutines.withTimeoutOrNull
+import java.net.InetAddress
 
 enum class ControllerState {
     DISCONNECTED,
@@ -31,7 +49,7 @@ enum class ControllerState {
 
 class ControllerSessionCoordinator(
     private val context: Context,
-    private val scope: CoroutineScope = CoroutineScope(Dispatchers.IO)
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 ) {
     val trustStore = TrustStore(context)
     private val nsdDiscovery = NsdDiscovery(context)
@@ -47,6 +65,20 @@ class ControllerSessionCoordinator(
     private val _activeSasCode = MutableStateFlow<String?>(null)
     val activeSasCode = _activeSasCode.asStateFlow()
 
+    private val _screenConfigFlow = MutableStateFlow<ScreenConfig?>(null)
+    val screenConfigFlow: StateFlow<ScreenConfig?> = _screenConfigFlow.asStateFlow()
+
+    private val _incomingVideoFrames = MutableSharedFlow<ByteArray>(
+        replay = 0,
+        extraBufferCapacity = 4,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val incomingVideoFrames: SharedFlow<ByteArray> = _incomingVideoFrames.asSharedFlow()
+
+    private val _connectionError = MutableStateFlow<String?>(null)
+    val connectionError: StateFlow<String?> = _connectionError.asStateFlow()
+
+    @Volatile
     private var activeSession: AuthenticatedSessionManager? = null
     private var sasConfirmationCallback: ((Boolean) -> Unit)? = null
     private var sessionJob: Job? = null
@@ -109,6 +141,47 @@ class ControllerSessionCoordinator(
         _activeSasCode.value = null
     }
 
+    fun connectDirect(host: String, port: Int = SecureTcpServer.DEFAULT_PORT) {
+        val trimmedHost = host.trim()
+        if (trimmedHost.isEmpty()) {
+            _connectionError.value = "Please enter an IP address"
+            return
+        }
+
+        scope.launch {
+            try {
+                _connectionError.value = null
+                val address = InetAddress.getByName(trimmedHost)
+                val agent = DiscoveredAgent(
+                    serviceName = "Direct ($trimmedHost)",
+                    host = address,
+                    port = port
+                )
+                _discoveredAgent.value = agent
+                if (trustStore.isPaired()) {
+                    connectSession()
+                } else {
+                    _controllerState.value = ControllerState.AGENT_FOUND
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("ControllerCoordinator", "Direct connect error: ${e.message}", e)
+                _connectionError.value = "Connection failed: ${e.message}"
+            }
+        }
+    }
+
+    fun unpair() {
+        disconnectSession()
+        trustStore.unpair()
+        _screenConfigFlow.value = null
+        _connectionError.value = null
+        _controllerState.value = if (_discoveredAgent.value != null) {
+            ControllerState.AGENT_FOUND
+        } else {
+            ControllerState.DISCONNECTED
+        }
+    }
+
     fun connectSession() {
         val agent = _discoveredAgent.value ?: return
         if (!trustStore.isPaired()) {
@@ -116,11 +189,15 @@ class ControllerSessionCoordinator(
             return
         }
 
+        _connectionError.value = null
+        _screenConfigFlow.value = null
+
         sessionJob?.cancel()
         sessionJob = scope.launch {
             var session: AuthenticatedSessionManager? = null
             var heartbeatJob: Job? = null
             var watchdogJob: Job? = null
+            var videoForwardJob: Job? = null
 
             try {
                 android.util.Log.i("ControllerCoordinator", "Connecting TCP socket to Agent at ${agent.host.hostAddress}:${agent.port}...")
@@ -131,6 +208,7 @@ class ControllerSessionCoordinator(
                 val authSuccess = activeSessionMgr.initiateControllerSession()
                 if (!authSuccess) {
                     android.util.Log.w("ControllerCoordinator", "Mutual authentication handshake failed.")
+                    _connectionError.value = "Authentication handshake failed"
                     activeSessionMgr.close("Handshake failed")
                     _controllerState.value = ControllerState.DISCONNECTED
                     return@launch
@@ -138,7 +216,25 @@ class ControllerSessionCoordinator(
 
                 activeSession = activeSessionMgr
                 _controllerState.value = ControllerState.SESSION_CONNECTED
-                android.util.Log.i("ControllerCoordinator", "Session ESTABLISHED. Starting heartbeat and reader loops.")
+                android.util.Log.i("ControllerCoordinator", "Session ESTABLISHED. Starting heartbeat, video, and reader loops.")
+
+                // Forward incoming raw video frames
+                videoForwardJob = launch {
+                    activeSessionMgr.incomingVideoFrames.collect { frame ->
+                        _incomingVideoFrames.tryEmit(frame)
+                    }
+                }
+
+                // Request screen streaming automatically upon establishing session
+                try {
+                    activeSessionMgr.sendMessage(
+                        category = FrameConstants.CATEGORY_SCREEN,
+                        type = FrameConstants.TYPE_SCREEN_CONTROL,
+                        message = ScreenStreamControl(start = true)
+                    )
+                } catch (e: Exception) {
+                    android.util.Log.w("ControllerCoordinator", "Failed to send initial ScreenStreamControl(start=true): ${e.message}")
+                }
 
                 // Launch Heartbeat Ping Loop
                 heartbeatJob = launch {
@@ -181,9 +277,23 @@ class ControllerSessionCoordinator(
                         FrameConstants.CATEGORY_HEARTBEAT -> {
                             if (header.type == FrameConstants.TYPE_HEARTBEAT_PONG) {
                                 val jsonStr = String(payload, Charsets.UTF_8)
-                                val pong = json.decodeFromString<com.personal.rc.protocol.model.HeartbeatPong>(jsonStr)
-                                com.personal.rc.protocol.validator.MessageValidator.validateHeartbeatPong(pong)
+                                val pong = json.decodeFromString<HeartbeatPong>(jsonStr)
+                                MessageValidator.validateHeartbeatPong(pong)
                                 android.util.Log.d("ControllerCoordinator", "Received valid Heartbeat Pong from Agent (echoed timestamp=${pong.echoTimestampMs})")
+                            }
+                        }
+                        FrameConstants.CATEGORY_SCREEN -> {
+                            when (header.type) {
+                                FrameConstants.TYPE_SCREEN_CONFIG -> {
+                                    val jsonStr = String(payload, Charsets.UTF_8)
+                                    val config = json.decodeFromString<ScreenConfig>(jsonStr)
+                                    MessageValidator.validateScreenConfig(config)
+                                    _screenConfigFlow.value = config
+                                    android.util.Log.i("ControllerCoordinator", "Received ScreenConfig: ${config.width}x${config.height} dpi=${config.dpi} orientation=${config.orientation}")
+                                }
+                                FrameConstants.TYPE_SCREEN_FRAME -> {
+                                    // Already forwarded to _incomingVideoFrames via AuthenticatedSessionManager
+                                }
                             }
                         }
                         FrameConstants.CATEGORY_CLOSE -> {
@@ -202,12 +312,147 @@ class ControllerSessionCoordinator(
             } catch (e: Exception) {
                 android.util.Log.i("ControllerCoordinator", "Session loop ended: ${e.message}")
             } finally {
+                videoForwardJob?.cancel()
                 heartbeatJob?.cancel()
                 watchdogJob?.cancel()
+                _screenConfigFlow.value = null
                 session?.close("Session teardown")
                 activeSession = null
                 _controllerState.value = ControllerState.DISCONNECTED
                 android.util.Log.i("ControllerCoordinator", "Controller session disconnected. State -> DISCONNECTED")
+            }
+        }
+    }
+
+    fun sendScreenStreamControl(
+        start: Boolean,
+        maxFps: Int = 20,
+        bitrateBps: Int = 1_500_000,
+        scale: Float = 0.5f
+    ) {
+        val session = activeSession ?: return
+        if (!session.isEstablished) return
+        scope.launch {
+            try {
+                val ctrl = ScreenStreamControl(
+                    start = start,
+                    maxFps = maxFps,
+                    bitrateBps = bitrateBps,
+                    scale = scale
+                )
+                MessageValidator.validateScreenStreamControl(ctrl)
+                session.sendMessage(
+                    category = FrameConstants.CATEGORY_SCREEN,
+                    type = FrameConstants.TYPE_SCREEN_CONTROL,
+                    message = ctrl
+                )
+            } catch (e: Exception) {
+                android.util.Log.w("ControllerCoordinator", "Failed sending ScreenStreamControl: ${e.message}")
+            }
+        }
+    }
+
+    fun sendTap(xRatio: Float, yRatio: Float) {
+        val session = activeSession ?: return
+        if (!session.isEstablished) return
+        scope.launch {
+            try {
+                val tap = ControlTap(
+                    xRatio = xRatio.coerceIn(0.0f, 1.0f),
+                    yRatio = yRatio.coerceIn(0.0f, 1.0f)
+                )
+                MessageValidator.validateTap(tap)
+                session.sendMessage(
+                    category = FrameConstants.CATEGORY_CONTROL,
+                    type = FrameConstants.TYPE_CONTROL_TAP,
+                    message = tap
+                )
+            } catch (e: Exception) {
+                android.util.Log.w("ControllerCoordinator", "Failed sending ControlTap: ${e.message}")
+            }
+        }
+    }
+
+    fun sendSwipe(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long = 250L
+    ) {
+        val session = activeSession ?: return
+        if (!session.isEstablished) return
+        scope.launch {
+            try {
+                val swipe = ControlSwipe(
+                    startXRatio = startX.coerceIn(0.0f, 1.0f),
+                    startYRatio = startY.coerceIn(0.0f, 1.0f),
+                    endXRatio = endX.coerceIn(0.0f, 1.0f),
+                    endYRatio = endY.coerceIn(0.0f, 1.0f),
+                    durationMs = durationMs.coerceIn(10L, 5_000L)
+                )
+                MessageValidator.validateSwipe(swipe)
+                session.sendMessage(
+                    category = FrameConstants.CATEGORY_CONTROL,
+                    type = FrameConstants.TYPE_CONTROL_SWIPE,
+                    message = swipe
+                )
+            } catch (e: Exception) {
+                android.util.Log.w("ControllerCoordinator", "Failed sending ControlSwipe: ${e.message}")
+            }
+        }
+    }
+
+    fun sendGlobalAction(action: Int) {
+        val session = activeSession ?: return
+        if (!session.isEstablished) return
+        scope.launch {
+            try {
+                val globalAction = ControlGlobalAction(action = action)
+                MessageValidator.validateGlobalAction(globalAction)
+                session.sendMessage(
+                    category = FrameConstants.CATEGORY_CONTROL,
+                    type = FrameConstants.TYPE_CONTROL_GLOBAL_ACTION,
+                    message = globalAction
+                )
+            } catch (e: Exception) {
+                android.util.Log.w("ControllerCoordinator", "Failed sending ControlGlobalAction: ${e.message}")
+            }
+        }
+    }
+
+    fun sendText(text: String) {
+        val session = activeSession ?: return
+        if (!session.isEstablished) return
+        scope.launch {
+            try {
+                val textMsg = ControlText(text = text)
+                MessageValidator.validateText(textMsg)
+                session.sendMessage(
+                    category = FrameConstants.CATEGORY_CONTROL,
+                    type = FrameConstants.TYPE_CONTROL_TEXT,
+                    message = textMsg
+                )
+            } catch (e: Exception) {
+                android.util.Log.w("ControllerCoordinator", "Failed sending ControlText: ${e.message}")
+            }
+        }
+    }
+
+    fun sendKey(keyCode: Int) {
+        val session = activeSession ?: return
+        if (!session.isEstablished) return
+        scope.launch {
+            try {
+                val keyMsg = ControlKey(keyCode = keyCode)
+                MessageValidator.validateKey(keyMsg)
+                session.sendMessage(
+                    category = FrameConstants.CATEGORY_CONTROL,
+                    type = FrameConstants.TYPE_CONTROL_KEY,
+                    message = keyMsg
+                )
+            } catch (e: Exception) {
+                android.util.Log.w("ControllerCoordinator", "Failed sending ControlKey: ${e.message}")
             }
         }
     }
@@ -246,10 +491,35 @@ class ControllerSessionCoordinator(
 
     fun disconnectSession() {
         android.util.Log.i("ControllerCoordinator", "disconnectSession invoked")
+        val sessionToClose = activeSession
+        activeSession = null
         sessionJob?.cancel()
         sessionJob = null
-        activeSession?.close("User disconnect")
-        activeSession = null
+        _screenConfigFlow.value = null
         _controllerState.value = ControllerState.DISCONNECTED
+
+        if (sessionToClose != null) {
+            scope.launch {
+                try {
+                    withTimeoutOrNull(500L) {
+                        if (sessionToClose.isEstablished) {
+                            sessionToClose.sendMessage(
+                                category = FrameConstants.CATEGORY_SCREEN,
+                                type = FrameConstants.TYPE_SCREEN_CONTROL,
+                                message = ScreenStreamControl(start = false)
+                            )
+                            sessionToClose.sendMessage(
+                                category = FrameConstants.CATEGORY_CLOSE,
+                                type = FrameConstants.TYPE_SESSION_CLOSE,
+                                message = SessionClose(reasonCode = 0, description = "User disconnect")
+                            )
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    sessionToClose.close("User disconnect")
+                }
+            }
+        }
     }
 }

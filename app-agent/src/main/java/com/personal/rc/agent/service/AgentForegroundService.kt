@@ -6,15 +6,31 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.personal.rc.agent.input.RemoteAccessibilityService
+import com.personal.rc.agent.screen.ScreenStreamEncoder
 import com.personal.rc.network.discovery.NsdAdvertiser
 import com.personal.rc.network.session.AgentPairingCoordinator
 import com.personal.rc.network.session.AuthenticatedSessionManager
 import com.personal.rc.network.socket.SecureTcpServer
 import com.personal.rc.protocol.frame.FrameConstants
+import com.personal.rc.protocol.model.ControlGlobalAction
+import com.personal.rc.protocol.model.ControlKey
+import com.personal.rc.protocol.model.ControlSwipe
+import com.personal.rc.protocol.model.ControlTap
+import com.personal.rc.protocol.model.ControlText
+import com.personal.rc.protocol.model.ScreenStreamControl
+import com.personal.rc.protocol.validator.MessageValidator
 import com.personal.rc.storage.TrustStore
+import com.personal.rc.storage.audit.SecurityAuditLogger
+import com.personal.rc.storage.audit.SecurityEvent
+import com.personal.rc.storage.audit.SecurityEventType
+import com.personal.rc.storage.audit.SecuritySeverity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,6 +61,27 @@ class AgentForegroundService : Service() {
 
         private var sasConfirmationCallback: ((Boolean) -> Unit)? = null
 
+        @Volatile
+        private var mediaProjectionResultCode: Int? = null
+
+        @Volatile
+        private var mediaProjectionData: Intent? = null
+
+        private val _isScreenCaptureGranted = MutableStateFlow(false)
+        val isScreenCaptureGranted = _isScreenCaptureGranted.asStateFlow()
+
+        fun setMediaProjectionPermission(resultCode: Int, data: Intent) {
+            mediaProjectionResultCode = resultCode
+            mediaProjectionData = Intent(data)
+            _isScreenCaptureGranted.value = true
+        }
+
+        fun clearMediaProjectionPermission() {
+            mediaProjectionResultCode = null
+            mediaProjectionData = null
+            _isScreenCaptureGranted.value = false
+        }
+
         fun confirmSas(accepted: Boolean) {
             sasConfirmationCallback?.invoke(accepted)
             sasConfirmationCallback = null
@@ -53,10 +90,17 @@ class AgentForegroundService : Service() {
     }
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
     private lateinit var trustStore: TrustStore
     private lateinit var tcpServer: SecureTcpServer
     private lateinit var nsdAdvertiser: NsdAdvertiser
     private lateinit var pairingCoordinator: AgentPairingCoordinator
+
+    @Volatile
+    private var activeMediaProjection: MediaProjection? = null
+
+    @Volatile
+    private var activeScreenEncoder: ScreenStreamEncoder? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -66,7 +110,7 @@ class AgentForegroundService : Service() {
         tcpServer = SecureTcpServer()
 
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("Agent listening for connections..."))
+        startForegroundConnectedDevice("Agent listening for connections...")
         startAgent()
     }
 
@@ -144,7 +188,7 @@ class AgentForegroundService : Service() {
                                 FrameConstants.CATEGORY_HEARTBEAT -> {
                                     if (header.type == FrameConstants.TYPE_HEARTBEAT_PING) {
                                         val jsonStr = String(payload, Charsets.UTF_8)
-                                        val ping = kotlinx.serialization.json.Json.decodeFromString<com.personal.rc.protocol.model.HeartbeatPing>(jsonStr)
+                                        val ping = json.decodeFromString<com.personal.rc.protocol.model.HeartbeatPing>(jsonStr)
                                         com.personal.rc.protocol.validator.MessageValidator.validateHeartbeatPing(ping)
                                         android.util.Log.d("AgentService", "Received Heartbeat Ping (timestamp=${ping.timestampMs}), sending Pong...")
                                         session.sendHeartbeatPong(ping.timestampMs)
@@ -153,7 +197,7 @@ class AgentForegroundService : Service() {
                                 FrameConstants.CATEGORY_AUTH -> {
                                     if (header.type == FrameConstants.TYPE_REKEY_REQUEST) {
                                         val jsonStr = String(payload, Charsets.UTF_8)
-                                        val rekeyReq = kotlinx.serialization.json.Json.decodeFromString<com.personal.rc.protocol.model.RekeyRequest>(jsonStr)
+                                        val rekeyReq = json.decodeFromString<com.personal.rc.protocol.model.RekeyRequest>(jsonStr)
                                         android.util.Log.i("AgentService", "Received RekeyRequest from Controller. Handling rekey...")
                                         session.handleRekeyRequest(rekeyReq)
                                     }
@@ -161,7 +205,7 @@ class AgentForegroundService : Service() {
                                 FrameConstants.CATEGORY_KILL -> {
                                     if (header.type == FrameConstants.TYPE_KILL_REQUEST) {
                                         val jsonStr = String(payload, Charsets.UTF_8)
-                                        val killReq = kotlinx.serialization.json.Json.decodeFromString<com.personal.rc.protocol.model.KillRequest>(jsonStr)
+                                        val killReq = json.decodeFromString<com.personal.rc.protocol.model.KillRequest>(jsonStr)
                                         com.personal.rc.protocol.validator.MessageValidator.validateKillRequest(killReq)
 
                                         val pinnedPeerKey = trustStore.getPinnedPeerPublicKey()
@@ -171,6 +215,10 @@ class AgentForegroundService : Service() {
                                             val isSigValid = com.personal.rc.crypto.ec.Ed25519Signer.verify(pinnedPeerKey, killPayloadBytes, sigBytes)
                                             if (isSigValid) {
                                                 android.util.Log.w("AgentService", "EMERGENCY KILL SWITCH ACTIVATED! Wiping all trust store keys.")
+                                                stopScreenStreaming()
+                                                try { activeMediaProjection?.stop() } catch (_: Exception) {}
+                                                activeMediaProjection = null
+                                                clearMediaProjectionPermission()
                                                 trustStore.wipeAll()
                                                 session.close("Emergency Kill Switch Activated")
                                                 _serviceState.value = AgentServiceState.PAIRING_MODE
@@ -179,6 +227,14 @@ class AgentForegroundService : Service() {
                                                 android.util.Log.e("AgentService", "Invalid KillRequest signature! Command rejected.")
                                             }
                                         }
+                                    }
+                                }
+                                FrameConstants.CATEGORY_CONTROL -> {
+                                    handleControlFrame(header.type, payload)
+                                }
+                                FrameConstants.CATEGORY_SCREEN -> {
+                                    if (header.type == FrameConstants.TYPE_SCREEN_CONTROL) {
+                                        handleScreenControl(session, payload)
                                     }
                                 }
                                 FrameConstants.CATEGORY_CLOSE -> {
@@ -198,6 +254,7 @@ class AgentForegroundService : Service() {
                     android.util.Log.i("AgentService", "Session loop ended: ${e.message}")
                     session.close("Session exception: ${e.message}")
                 } finally {
+                    stopScreenStreaming()
                     watchdogJob?.cancel()
                     session.close("Session loop ended")
                     val nextState = if (trustStore.isPaired()) AgentServiceState.READY_PAIRED else AgentServiceState.PAIRING_MODE
@@ -205,6 +262,154 @@ class AgentForegroundService : Service() {
                     android.util.Log.i("AgentService", "Agent session teardown complete. State -> $nextState")
                 }
             }
+        }
+    }
+
+    private fun handleControlFrame(type: Byte, payload: ByteArray) {
+        val accessibilityService = RemoteAccessibilityService.instance
+        if (accessibilityService == null) {
+            SecurityAuditLogger.log(
+                SecurityEvent(
+                    eventType = SecurityEventType.ACCESSIBILITY_SERVICE_DISABLED,
+                    severity = SecuritySeverity.WARNING,
+                    description = "Dropped control command type=$type: RemoteAccessibilityService is not enabled"
+                )
+            )
+            return
+        }
+
+        val jsonStr = String(payload, Charsets.UTF_8)
+        try {
+            when (type) {
+                FrameConstants.TYPE_CONTROL_TAP -> {
+                    val tap = json.decodeFromString<ControlTap>(jsonStr)
+                    MessageValidator.validateTap(tap)
+                    accessibilityService.injectTap(tap.xRatio, tap.yRatio)
+                }
+                FrameConstants.TYPE_CONTROL_SWIPE -> {
+                    val swipe = json.decodeFromString<ControlSwipe>(jsonStr)
+                    MessageValidator.validateSwipe(swipe)
+                    accessibilityService.injectSwipe(
+                        swipe.startXRatio,
+                        swipe.startYRatio,
+                        swipe.endXRatio,
+                        swipe.endYRatio,
+                        swipe.durationMs
+                    )
+                }
+                FrameConstants.TYPE_CONTROL_GLOBAL_ACTION -> {
+                    val globalAction = json.decodeFromString<ControlGlobalAction>(jsonStr)
+                    MessageValidator.validateGlobalAction(globalAction)
+                    accessibilityService.injectGlobalAction(globalAction.action)
+                }
+                FrameConstants.TYPE_CONTROL_TEXT -> {
+                    val textMsg = json.decodeFromString<ControlText>(jsonStr)
+                    MessageValidator.validateText(textMsg)
+                    accessibilityService.injectText(textMsg.text)
+                }
+                FrameConstants.TYPE_CONTROL_KEY -> {
+                    val keyMsg = json.decodeFromString<ControlKey>(jsonStr)
+                    MessageValidator.validateKey(keyMsg)
+                    accessibilityService.injectKey(keyMsg.keyCode)
+                }
+                else -> {
+                    android.util.Log.w("AgentService", "Unknown control command type: $type")
+                }
+            }
+        } catch (e: IllegalArgumentException) {
+            android.util.Log.w("AgentService", "Invalid control command payload (type=$type): ${e.message}")
+        } catch (e: Exception) {
+            android.util.Log.w("AgentService", "Failed to process control command (type=$type): ${e.message}")
+        }
+    }
+
+    private suspend fun handleScreenControl(session: AuthenticatedSessionManager, payload: ByteArray) {
+        val jsonStr = String(payload, Charsets.UTF_8)
+        val ctrl = try {
+            json.decodeFromString<ScreenStreamControl>(jsonStr).also {
+                MessageValidator.validateScreenStreamControl(it)
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("AgentService", "Invalid ScreenStreamControl payload: ${e.message}")
+            return
+        }
+
+        if (!ctrl.start) {
+            android.util.Log.i("AgentService", "Stopping screen stream on Controller request.")
+            stopScreenStreaming()
+            return
+        }
+
+        stopScreenStreaming()
+
+        val existingProjection = activeMediaProjection
+        val resultCode = mediaProjectionResultCode
+        val resultData = mediaProjectionData
+        if (existingProjection == null && (resultCode == null || resultData == null)) {
+            android.util.Log.w("AgentService", "Cannot start screen stream: MediaProjection permission not granted.")
+            return
+        }
+
+        try {
+            upgradeForegroundServiceForMediaProjection()
+            val projection = existingProjection ?: run {
+                val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                manager.getMediaProjection(resultCode!!, Intent(resultData!!)).also {
+                    activeMediaProjection = it
+                }
+            }
+
+            val encoder = ScreenStreamEncoder(
+                context = applicationContext,
+                mediaProjection = projection,
+                session = session,
+                scope = serviceScope,
+                maxFps = ctrl.maxFps,
+                bitrateBps = ctrl.bitrateBps,
+                scale = ctrl.scale,
+                onProjectionStopped = {
+                    activeMediaProjection = null
+                    activeScreenEncoder = null
+                    clearMediaProjectionPermission()
+                    startForegroundConnectedDevice("Agent listening for connections...")
+                }
+            )
+            activeScreenEncoder = encoder
+            encoder.start()
+        } catch (e: Exception) {
+            android.util.Log.e("AgentService", "Failed starting screen stream: ${e.message}", e)
+            stopScreenStreaming()
+            try { activeMediaProjection?.stop() } catch (_: Exception) {}
+            activeMediaProjection = null
+            clearMediaProjectionPermission()
+        }
+    }
+
+    private fun stopScreenStreaming() {
+        activeScreenEncoder?.stop()
+        activeScreenEncoder = null
+        startForegroundConnectedDevice("Agent listening for connections...")
+    }
+
+    private fun startForegroundConnectedDevice(text: String) {
+        val notification = buildNotification(text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun upgradeForegroundServiceForMediaProjection() {
+        val notification = buildNotification("Agent screen streaming active")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
         }
     }
 
@@ -232,6 +437,9 @@ class AgentForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        stopScreenStreaming()
+        try { activeMediaProjection?.stop() } catch (_: Exception) {}
+        activeMediaProjection = null
         nsdAdvertiser.stopAdvertising()
         tcpServer.stop()
         serviceScope.cancel()

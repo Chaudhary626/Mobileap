@@ -3,6 +3,7 @@ package com.personal.rc.controller.ui
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,6 +12,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -18,6 +22,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -25,7 +30,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,15 +41,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.personal.rc.controller.session.ControllerSessionCoordinator
 import com.personal.rc.controller.session.ControllerState
-import kotlinx.coroutines.launch
+import com.personal.rc.controller.viewmodel.ControllerViewModel
 
 class ControllerActivity : ComponentActivity() {
 
-    private lateinit var sessionCoordinator: ControllerSessionCoordinator
+    private val viewModel: ControllerViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        sessionCoordinator = ControllerSessionCoordinator(applicationContext)
 
         setContent {
             MaterialTheme {
@@ -53,7 +56,12 @@ class ControllerActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    ControllerScreen(sessionCoordinator = sessionCoordinator)
+                    val state by viewModel.sessionCoordinator.controllerState.collectAsState()
+                    if (state == ControllerState.SESSION_CONNECTED) {
+                        RemoteControlScreen(sessionCoordinator = viewModel.sessionCoordinator)
+                    } else {
+                        ControllerDashboardScreen(sessionCoordinator = viewModel.sessionCoordinator)
+                    }
                 }
             }
         }
@@ -61,26 +69,21 @@ class ControllerActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        sessionCoordinator.trustStore.syncFlows()
-    }
-
-    override fun onDestroy() {
-        sessionCoordinator.stopDiscovery()
-        sessionCoordinator.disconnectSession()
-        super.onDestroy()
+        viewModel.sessionCoordinator.trustStore.syncFlows()
     }
 }
 
 @Composable
-fun ControllerScreen(sessionCoordinator: ControllerSessionCoordinator) {
+fun ControllerDashboardScreen(sessionCoordinator: ControllerSessionCoordinator) {
     val state by sessionCoordinator.controllerState.collectAsState()
     val agent by sessionCoordinator.discoveredAgent.collectAsState()
     val activeSasCode by sessionCoordinator.activeSasCode.collectAsState()
     val isPaired by sessionCoordinator.trustStore.isPairedFlow.collectAsState()
     val pinnedPeerName by sessionCoordinator.trustStore.pinnedPeerNameFlow.collectAsState()
+    val connectionError by sessionCoordinator.connectionError.collectAsState()
 
-    var showKillDialog by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+    var manualIp by remember { mutableStateOf("") }
+    var manualPort by remember { mutableStateOf("52443") }
 
     Column(
         modifier = Modifier
@@ -91,7 +94,10 @@ fun ControllerScreen(sessionCoordinator: ControllerSessionCoordinator) {
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
         ) {
             Text(
                 text = "Remote Controller",
@@ -100,9 +106,10 @@ fun ControllerScreen(sessionCoordinator: ControllerSessionCoordinator) {
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Phase 1 - Cryptographic Pairing & Session Engine",
+                text = "Remote Controller - Secure Transport & Live Control",
                 style = MaterialTheme.typography.bodyMedium,
-                color = Color.Gray
+                color = Color.Gray,
+                textAlign = TextAlign.Center
             )
 
             Spacer(modifier = Modifier.height(24.dp))
@@ -136,10 +143,18 @@ fun ControllerScreen(sessionCoordinator: ControllerSessionCoordinator) {
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium
                     )
+                    if (connectionError != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = connectionError ?: "",
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 13.sp
+                        )
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -170,6 +185,62 @@ fun ControllerScreen(sessionCoordinator: ControllerSessionCoordinator) {
                     }
                 }
             }
+
+            Spacer(modifier = Modifier.height(20.dp))
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFF5F5F5))
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Manual IP Connect",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 16.sp
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Use when mDNS/NSD discovery is blocked on a hotspot or isolated Wi-Fi.",
+                        fontSize = 12.sp,
+                        color = Color.Gray
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = manualIp,
+                            onValueChange = { manualIp = it },
+                            label = { Text("Agent IPv4") },
+                            placeholder = { Text("192.168.43.1") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = manualPort,
+                            onValueChange = { manualPort = it },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            modifier = Modifier.width(96.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = {
+                            sessionCoordinator.connectDirect(
+                                host = manualIp,
+                                port = manualPort.toIntOrNull() ?: 52443
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Connect / Target IP")
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
         }
 
         // SAS Code Dialog
@@ -203,50 +274,14 @@ fun ControllerScreen(sessionCoordinator: ControllerSessionCoordinator) {
             )
         }
 
-        // Emergency Kill Switch Dialog
-        if (showKillDialog) {
-            AlertDialog(
-                onDismissRequest = { showKillDialog = false },
-                title = { Text("EMERGENCY KILL SWITCH") },
-                text = {
-                    Text("This will send a signed emergency command to the Agent to immediately terminate sessions, wipe all cryptographic keys, unpair devices, and quarantine the app.")
-                },
-                confirmButton = {
-                    Button(
-                        onClick = {
-                            showKillDialog = false
-                            scope.launch {
-                                sessionCoordinator.triggerKillSwitch(tier = 1)
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                    ) {
-                        Text("EXECUTE KILL")
-                    }
-                },
-                dismissButton = {
-                    OutlinedButton(onClick = { showKillDialog = false }) {
-                        Text("Cancel")
-                    }
-                }
-            )
-        }
-
         Column(modifier = Modifier.fillMaxWidth()) {
-            if (state == ControllerState.SESSION_CONNECTED) {
+            if (isPaired) {
                 Button(
-                    onClick = { showKillDialog = true },
+                    onClick = { sessionCoordinator.unpair() },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("EMERGENCY KILL SWITCH")
-                }
-                Spacer(modifier = Modifier.height(12.dp))
-                OutlinedButton(
-                    onClick = { sessionCoordinator.disconnectSession() },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Disconnect Session")
+                    Text("Unpair Device")
                 }
             }
         }

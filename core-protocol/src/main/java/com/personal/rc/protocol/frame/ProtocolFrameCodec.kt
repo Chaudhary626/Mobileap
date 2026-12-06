@@ -54,21 +54,23 @@ class ProtocolFrameCodec(
         val payload = ByteArray(header.payloadLength)
         readFully(inputStream, payload)
 
-        if (header.isEncrypted) {
-            // Anti-replay check
-            if (!slidingWindowFilter.checkAndAdd(header.sequenceNumber)) {
-                throw SecurityException("Replay or duplicate sequence number detected: ${header.sequenceNumber}")
-            }
-
-            val decryptedPayload = cipherState.decrypt(
-                sequenceNumber = header.sequenceNumber,
-                associatedData = null,
-                ciphertextWithTag = payload
+        if (!header.isEncrypted) {
+            throw SecurityException(
+                "Unencrypted frame rejected in encrypted session (category=${header.category}, type=${header.type}, flags=${header.flags})"
             )
-            return Pair(header, decryptedPayload)
-        } else {
-            return Pair(header, payload)
         }
+
+        // Anti-replay check
+        if (!slidingWindowFilter.checkAndAdd(header.sequenceNumber)) {
+            throw SecurityException("Replay or duplicate sequence number detected: ${header.sequenceNumber}")
+        }
+
+        val decryptedPayload = cipherState.decrypt(
+            sequenceNumber = header.sequenceNumber,
+            associatedData = null,
+            ciphertextWithTag = payload
+        )
+        return Pair(header, decryptedPayload)
     }
 
     private fun readFully(inputStream: InputStream, buffer: ByteArray) {
