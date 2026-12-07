@@ -4,6 +4,7 @@ import android.view.KeyEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Apps
@@ -51,10 +53,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.personal.rc.controller.service.ControllerForegroundService
 import com.personal.rc.controller.session.ControllerSessionCoordinator
 import com.personal.rc.controller.video.H264SurfaceDecoder
 import com.personal.rc.protocol.model.ControlGlobalAction
@@ -64,6 +69,9 @@ import kotlin.math.hypot
 @Composable
 fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
     val screenConfig by sessionCoordinator.screenConfigFlow.collectAsState()
+    val isRecording by sessionCoordinator.isRecordingFlow.collectAsState()
+    val recordingDurationSec by sessionCoordinator.recordingDurationSecFlow.collectAsState()
+    val vaultSyncStatus by sessionCoordinator.vaultSyncStatusFlow.collectAsState()
     val decoder = remember { H264SurfaceDecoder() }
     val scope = rememberCoroutineScope()
 
@@ -220,6 +228,42 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
                     }
                 }
             }
+
+            if (isRecording) {
+                Surface(
+                    color = Color(0xCCD32F2F),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(12.dp)
+                ) {
+                    Text(
+                        text = "● REC ${ControllerForegroundService.formatDuration(recordingDurationSec)}",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            if (vaultSyncStatus != null) {
+                Surface(
+                    color = Color(0xCC1565C0),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(12.dp)
+                ) {
+                    Text(
+                        text = vaultSyncStatus ?: "",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
         }
 
         Surface(
@@ -230,7 +274,7 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -248,6 +292,25 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
                 }
                 IconButton(onClick = { showTextDialog = true }) {
                     Icon(Icons.Default.Keyboard, contentDescription = "Type Text")
+                }
+                Surface(
+                    color = if (isRecording) Color(0xFFD32F2F) else Color(0xFF3A3A3C),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.clickable {
+                        if (isRecording) {
+                            sessionCoordinator.stopRecording()
+                        } else {
+                            sessionCoordinator.startRecording()
+                        }
+                    }
+                ) {
+                    Text(
+                        text = if (isRecording) "■ STOP" else "● REC",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
                 }
                 IconButton(onClick = { sessionCoordinator.disconnectSession() }) {
                     Icon(Icons.Default.Close, contentDescription = "Disconnect")

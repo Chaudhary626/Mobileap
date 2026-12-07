@@ -34,6 +34,9 @@ class RemoteAccessibilityService : AccessibilityService() {
 
         private val _isServiceEnabledFlow = MutableStateFlow(false)
         val isServiceEnabledFlow: StateFlow<Boolean> = _isServiceEnabledFlow.asStateFlow()
+
+        @Volatile
+        var onAppWindowOpened: ((String) -> Unit)? = null
     }
 
     override fun onServiceConnected() {
@@ -44,7 +47,12 @@ class RemoteAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // No-op: passive event stream not required for active gesture/global action injection.
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val pkg = event.packageName?.toString()
+            if (!pkg.isNullOrBlank()) {
+                onAppWindowOpened?.invoke(pkg)
+            }
+        }
     }
 
     override fun onInterrupt() {

@@ -154,6 +154,11 @@ data class ScreenStreamControl(
     val scale: Float = 0.4f
 ) : ProtocolMessage
 
+@Serializable
+data class RecordingStateMessage(
+    val enabled: Boolean
+) : ProtocolMessage
+
 // ---------------------- EMERGENCY / KILL SWITCH ----------------------
 
 @Serializable

@@ -58,8 +58,9 @@ object MessageValidator {
                 when (type) {
                     FrameConstants.TYPE_SCREEN_CONFIG,
                     FrameConstants.TYPE_SCREEN_FRAME,
-                    FrameConstants.TYPE_SCREEN_CONTROL -> {
-                        // Allowed screen streaming types
+                    FrameConstants.TYPE_SCREEN_CONTROL,
+                    FrameConstants.TYPE_RECORDING_STATE -> {
+                        // Allowed screen streaming & recording state types
                     }
                     else -> {
                         throw SecurityException("Unauthorized screen message type: $type")

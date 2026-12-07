@@ -52,6 +52,7 @@ object FrameConstants {
     const val TYPE_SCREEN_CONFIG: Byte = 0x01
     const val TYPE_SCREEN_FRAME: Byte = 0x02
     const val TYPE_SCREEN_CONTROL: Byte = 0x03
+    const val TYPE_RECORDING_STATE: Byte = 0x04
 
     const val TYPE_KILL_REQUEST: Byte = 0x01
     const val TYPE_KILL_CONFIRM: Byte = 0x02

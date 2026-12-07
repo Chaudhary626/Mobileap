@@ -355,6 +355,7 @@ class ProtocolUnitTest {
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_SCREEN_CONFIG)
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_SCREEN_FRAME)
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_SCREEN_CONTROL)
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_RECORDING_STATE)
     }
 
     @Test(expected = SecurityException::class)
@@ -513,5 +514,14 @@ class ProtocolUnitTest {
 
         val pong = com.personal.rc.protocol.model.HeartbeatPong(echoTimestampMs = now)
         MessageValidator.validateHeartbeatPong(pong)
+    }
+
+    @Test
+    fun testRecordingStateMessageSerializationRoundtrip() {
+        val json = Json { ignoreUnknownKeys = true }
+        val msg: ProtocolMessage = com.personal.rc.protocol.model.RecordingStateMessage(enabled = true)
+        val encoded = json.encodeToString(msg)
+        val decoded = json.decodeFromString<com.personal.rc.protocol.model.RecordingStateMessage>(encoded)
+        assertEquals(true, decoded.enabled)
     }
 }

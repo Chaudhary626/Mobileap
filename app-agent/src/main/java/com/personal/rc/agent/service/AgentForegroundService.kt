@@ -4,27 +4,34 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.hardware.usb.UsbManager
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.personal.rc.agent.input.RemoteAccessibilityService
+import com.personal.rc.agent.screen.LiveSessionFrameSink
 import com.personal.rc.agent.screen.ScreenStreamEncoder
+import com.personal.rc.agent.screen.VaultPushFrameSink
 import com.personal.rc.network.discovery.NsdAdvertiser
 import com.personal.rc.network.session.AgentPairingCoordinator
 import com.personal.rc.network.session.AuthenticatedSessionManager
 import com.personal.rc.network.socket.RelayClientConnector
 import com.personal.rc.network.socket.SecureTcpServer
+import com.personal.rc.network.vault.VaultCrypto
 import com.personal.rc.protocol.frame.FrameConstants
 import com.personal.rc.protocol.model.ControlGlobalAction
 import com.personal.rc.protocol.model.ControlKey
 import com.personal.rc.protocol.model.ControlSwipe
 import com.personal.rc.protocol.model.ControlTap
 import com.personal.rc.protocol.model.ControlText
+import com.personal.rc.protocol.model.RecordingStateMessage
 import com.personal.rc.protocol.model.ScreenStreamControl
 import com.personal.rc.protocol.validator.MessageValidator
 import com.personal.rc.storage.TrustStore
@@ -90,6 +97,12 @@ class AgentForegroundService : Service() {
         private val _relayErrorMessage = MutableStateFlow<String?>(null)
         val relayErrorMessage = _relayErrorMessage.asStateFlow()
 
+        private val _vaultFailoverActive = MutableStateFlow(false)
+        val vaultFailoverActive = _vaultFailoverActive.asStateFlow()
+
+        private val _isRemoteRecordingActive = MutableStateFlow(false)
+        val isRemoteRecordingActive = _isRemoteRecordingActive.asStateFlow()
+
         fun setMediaProjectionPermission(resultCode: Int, data: Intent) {
             mediaProjectionResultCode = resultCode
             mediaProjectionData = Intent(data)
@@ -126,6 +139,28 @@ class AgentForegroundService : Service() {
     @Volatile
     private var activeScreenEncoder: ScreenStreamEncoder? = null
 
+    @Volatile
+    private var lastGuardTriggerMs: Long = 0L
+
+    private var guardReceiverRegistered = false
+    private val guardBroadcastReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_USER_PRESENT -> onGuardTrigger("unlock")
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> onGuardTrigger("usb_otg")
+                Intent.ACTION_SCREEN_OFF -> {
+                    if (_vaultFailoverActive.value &&
+                        _serviceState.value != AgentServiceState.SESSION_ACTIVE &&
+                        !_isRemoteRecordingActive.value
+                    ) {
+                        android.util.Log.i("AgentService", "Screen off during Guard Mode vault stream -> stopping capture cleanly.")
+                        stopScreenStreaming()
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         trustStore = TrustStore(applicationContext)
@@ -135,6 +170,7 @@ class AgentForegroundService : Service() {
 
         createNotificationChannel()
         startForegroundConnectedDevice("Agent listening for connections...")
+        registerGuardTriggers()
         startAgent()
     }
 
@@ -284,6 +320,7 @@ class AgentForegroundService : Service() {
             android.util.Log.i("AgentService", "Paired client connected. Initiating handshake response...")
             val session = AuthenticatedSessionManager(clientSocket, trustStore)
             var watchdogJob: kotlinx.coroutines.Job? = null
+            var cleanSessionClose = false
             try {
                 val authSuccess = session.respondAgentSession()
                 if (authSuccess) {
@@ -336,6 +373,8 @@ class AgentForegroundService : Service() {
                                         val isSigValid = com.personal.rc.crypto.ec.Ed25519Signer.verify(pinnedPeerKey, killPayloadBytes, sigBytes)
                                         if (isSigValid) {
                                             android.util.Log.w("AgentService", "EMERGENCY KILL SWITCH ACTIVATED! Wiping all trust store keys.")
+                                            cleanSessionClose = true
+                                            _isRemoteRecordingActive.value = false
                                             stopScreenStreaming()
                                             try { activeMediaProjection?.stop() } catch (_: Exception) {}
                                             activeMediaProjection = null
@@ -356,12 +395,15 @@ class AgentForegroundService : Service() {
                                 handleControlFrame(header.type, payload)
                             }
                             FrameConstants.CATEGORY_SCREEN -> {
-                                if (header.type == FrameConstants.TYPE_SCREEN_CONTROL) {
-                                    handleScreenControl(session, payload)
+                                when (header.type) {
+                                    FrameConstants.TYPE_SCREEN_CONTROL -> handleScreenControl(session, payload)
+                                    FrameConstants.TYPE_RECORDING_STATE -> handleRecordingState(payload)
                                 }
                             }
                             FrameConstants.CATEGORY_CLOSE -> {
                                 android.util.Log.i("AgentService", "Received SessionClose message from Controller. Closing session.")
+                                cleanSessionClose = true
+                                _isRemoteRecordingActive.value = false
                                 session.close("Received SessionClose")
                                 break
                             }
@@ -377,12 +419,25 @@ class AgentForegroundService : Service() {
                 android.util.Log.i("AgentService", "Session loop ended: ${e.message}")
                 session.close("Session exception: ${e.message}")
             } finally {
-                stopScreenStreaming()
                 watchdogJob?.cancel()
                 session.close("Session loop ended")
                 val nextState = if (trustStore.isPaired()) AgentServiceState.READY_PAIRED else AgentServiceState.PAIRING_MODE
                 _serviceState.value = nextState
-                android.util.Log.i("AgentService", "Agent session teardown complete. State -> $nextState")
+
+                val shouldFailoverToVault = !cleanSessionClose &&
+                    _isRemoteRecordingActive.value &&
+                    trustStore.isPaired() &&
+                    activeScreenEncoder != null
+
+                if (shouldFailoverToVault) {
+                    val switched = switchActiveEncoderToVault("failover")
+                    if (!switched) {
+                        stopScreenStreaming()
+                    }
+                } else if (!_vaultFailoverActive.value) {
+                    stopScreenStreaming()
+                }
+                android.util.Log.i("AgentService", "Agent session teardown complete. State -> $nextState (vaultFailover=${_vaultFailoverActive.value})")
             }
         }
     }
@@ -458,11 +513,20 @@ class AgentForegroundService : Service() {
 
         if (!ctrl.start) {
             android.util.Log.i("AgentService", "Stopping screen stream on Controller request.")
+            _isRemoteRecordingActive.value = false
             stopScreenStreaming()
             return
         }
 
-        stopScreenStreaming()
+        val liveSink = LiveSessionFrameSink(session)
+        val runningEncoder = activeScreenEncoder
+        if (runningEncoder != null) {
+            android.util.Log.i("AgentService", "Reusing active ScreenStreamEncoder -> swapping to LiveSessionFrameSink.")
+            _vaultFailoverActive.value = false
+            upgradeForegroundServiceForMediaProjection("Agent screen streaming active")
+            runningEncoder.switchSink(liveSink)
+            return
+        }
 
         val existingProjection = activeMediaProjection
         val resultCode = mediaProjectionResultCode
@@ -473,7 +537,7 @@ class AgentForegroundService : Service() {
         }
 
         try {
-            upgradeForegroundServiceForMediaProjection()
+            upgradeForegroundServiceForMediaProjection("Agent screen streaming active")
             val projection = existingProjection ?: run {
                 val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 manager.getMediaProjection(resultCode!!, Intent(resultData!!)).also {
@@ -481,10 +545,11 @@ class AgentForegroundService : Service() {
                 }
             }
 
+            _vaultFailoverActive.value = false
             val encoder = ScreenStreamEncoder(
                 context = applicationContext,
                 mediaProjection = projection,
-                session = session,
+                currentSink = liveSink,
                 scope = serviceScope,
                 maxFps = ctrl.maxFps,
                 bitrateBps = ctrl.bitrateBps,
@@ -492,6 +557,7 @@ class AgentForegroundService : Service() {
                 onProjectionStopped = {
                     activeMediaProjection = null
                     activeScreenEncoder = null
+                    _vaultFailoverActive.value = false
                     clearMediaProjectionPermission()
                     startForegroundConnectedDevice("Agent listening for connections...")
                 }
@@ -507,7 +573,146 @@ class AgentForegroundService : Service() {
         }
     }
 
+    private fun handleRecordingState(payload: ByteArray) {
+        try {
+            val state = json.decodeFromString<RecordingStateMessage>(String(payload, Charsets.UTF_8))
+            _isRemoteRecordingActive.value = state.enabled
+            android.util.Log.i("AgentService", "Updated remote recording flag -> ${state.enabled}")
+        } catch (e: Exception) {
+            android.util.Log.w("AgentService", "Invalid RecordingStateMessage payload: ${e.message}")
+        }
+    }
+
+    private fun switchActiveEncoderToVault(prefix: String): Boolean {
+        val encoder = activeScreenEncoder ?: return false
+        val vaultSink = createVaultSink(prefix) ?: return false
+        _vaultFailoverActive.value = true
+        upgradeForegroundServiceForMediaProjection("Encrypted VPS Vault streaming active")
+        encoder.switchSink(vaultSink)
+        android.util.Log.i("AgentService", "Switched encoder in-memory to VPS Vault failover ($prefix).")
+        return true
+    }
+
+    private fun createVaultSink(prefix: String): VaultPushFrameSink? {
+        val relayHost = trustStore.getRelayHost()
+        val relayPort = trustStore.getRelayPort()
+        val relayToken = trustStore.getRelayToken()
+        val localId = trustStore.getLocalIdentity()
+        val peerPub = trustStore.getPinnedPeerPublicKey()
+
+        if (relayHost.isBlank() || !RelayClientConnector.isValidToken(relayToken) ||
+            localId == null || peerPub == null
+        ) {
+            android.util.Log.w("AgentService", "Cannot open VaultPushFrameSink: relay or pairing keys missing.")
+            return null
+        }
+
+        val masterKey = VaultCrypto.deriveMasterVaultKey(
+            localPublicKey = localId.publicKey,
+            peerPublicKey = peerPub,
+            relayToken = relayToken
+        )
+        val filename = "${prefix}_${System.currentTimeMillis()}.rcvault"
+        return VaultPushFrameSink(
+            relayHost = relayHost,
+            relayPort = relayPort,
+            relayToken = relayToken,
+            masterVaultKey = masterKey,
+            filename = filename,
+            onBroken = { reason ->
+                android.util.Log.w("AgentService", "VaultPushFrameSink broken ($reason)")
+                _vaultFailoverActive.value = false
+                if (_serviceState.value != AgentServiceState.SESSION_ACTIVE) {
+                    stopScreenStreaming()
+                }
+            }
+        )
+    }
+
+    private fun onGuardTrigger(reason: String) {
+        if (!trustStore.isGuardModeEnabled() || !trustStore.isPaired()) return
+        if (_serviceState.value == AgentServiceState.SESSION_ACTIVE || _vaultFailoverActive.value) return
+
+        val now = System.currentTimeMillis()
+        if (now - lastGuardTriggerMs < 10_000L) return
+        lastGuardTriggerMs = now
+
+        val existingProjection = activeMediaProjection
+        val resultCode = mediaProjectionResultCode
+        val resultData = mediaProjectionData
+        if (existingProjection == null && (resultCode == null || resultData == null)) {
+            android.util.Log.d("AgentService", "Guard Mode ($reason) skipped: Screen Capture permission not granted.")
+            return
+        }
+
+        serviceScope.launch {
+            if (_serviceState.value == AgentServiceState.SESSION_ACTIVE || _vaultFailoverActive.value) return@launch
+            val vaultSink = createVaultSink("guard") ?: return@launch
+            try {
+                upgradeForegroundServiceForMediaProjection("Guard Mode encrypted VPS Vault capture")
+                val projection = existingProjection ?: run {
+                    val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    manager.getMediaProjection(resultCode!!, Intent(resultData!!)).also {
+                        activeMediaProjection = it
+                    }
+                }
+                _vaultFailoverActive.value = true
+                val encoder = ScreenStreamEncoder(
+                    context = applicationContext,
+                    mediaProjection = projection,
+                    currentSink = vaultSink,
+                    scope = serviceScope,
+                    onProjectionStopped = {
+                        activeMediaProjection = null
+                        activeScreenEncoder = null
+                        _vaultFailoverActive.value = false
+                        clearMediaProjectionPermission()
+                        startForegroundConnectedDevice("Agent listening for connections...")
+                    }
+                )
+                activeScreenEncoder = encoder
+                encoder.start()
+                android.util.Log.i("AgentService", "Guard Mode triggered ($reason) -> streaming directly to VPS Vault.")
+            } catch (e: Exception) {
+                android.util.Log.w("AgentService", "Guard Mode capture start failed: ${e.message}")
+                vaultSink.close()
+                _vaultFailoverActive.value = false
+                stopScreenStreaming()
+            }
+        }
+    }
+
+    private fun registerGuardTriggers() {
+        RemoteAccessibilityService.onAppWindowOpened = { pkg ->
+            if (pkg != packageName) {
+                onGuardTrigger("app:$pkg")
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(Intent.ACTION_SCREEN_OFF)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(guardBroadcastReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(guardBroadcastReceiver, filter)
+        }
+        guardReceiverRegistered = true
+    }
+
+    private fun unregisterGuardTriggers() {
+        RemoteAccessibilityService.onAppWindowOpened = null
+        if (guardReceiverRegistered) {
+            guardReceiverRegistered = false
+            try {
+                unregisterReceiver(guardBroadcastReceiver)
+            } catch (_: Exception) {}
+        }
+    }
+
     private fun stopScreenStreaming() {
+        _vaultFailoverActive.value = false
         activeScreenEncoder?.stop()
         activeScreenEncoder = null
         startForegroundConnectedDevice("Agent listening for connections...")
@@ -522,8 +727,8 @@ class AgentForegroundService : Service() {
         }
     }
 
-    private fun upgradeForegroundServiceForMediaProjection() {
-        val notification = buildNotification("Agent screen streaming active")
+    private fun upgradeForegroundServiceForMediaProjection(text: String = "Agent screen streaming active") {
+        val notification = buildNotification(text)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
@@ -559,6 +764,8 @@ class AgentForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterGuardTriggers()
+        _isRemoteRecordingActive.value = false
         stopScreenStreaming()
         closePendingRelaySocket()
         _relayState.value = RelayConnectionState.DISABLED

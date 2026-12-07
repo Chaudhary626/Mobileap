@@ -15,8 +15,6 @@ import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Surface
 import android.view.WindowManager
-import com.personal.rc.network.session.AuthenticatedSessionManager
-import com.personal.rc.protocol.frame.FrameConstants
 import com.personal.rc.protocol.model.ScreenConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -32,12 +30,12 @@ import kotlin.coroutines.coroutineContext
 
 /**
  * Captures the device screen via MediaProjection + VirtualDisplay and streams hardware-encoded
- * H.264 NAL frames over an AuthenticatedSessionManager.
+ * H.264 NAL frames to the active EncodedFrameSink (Live session or in-memory VPS Vault).
  */
 class ScreenStreamEncoder(
     private val context: Context,
     private val mediaProjection: MediaProjection,
-    private val session: AuthenticatedSessionManager,
+    @Volatile private var currentSink: EncodedFrameSink,
     private val scope: CoroutineScope,
     private val maxFps: Int = 15,
     private val bitrateBps: Int = 600_000,
@@ -60,7 +58,31 @@ class ScreenStreamEncoder(
     private var drainJob: Job? = null
     private var syncFrameJob: Job? = null
     private var cachedCodecConfigPayload: ByteArray? = null
+    private var lastConfig: ScreenConfig? = null
     private var projectionCallback: MediaProjection.Callback? = null
+
+    fun currentSinkRef(): EncodedFrameSink = currentSink
+
+    fun switchSink(newSink: EncodedFrameSink) {
+        val oldSink = currentSink
+        currentSink = newSink
+        scope.launch(Dispatchers.IO) {
+            try {
+                lastConfig?.let { newSink.onConfig(it) }
+                cachedCodecConfigPayload?.let { newSink.onCodecConfigPacket(it) }
+                mediaCodec?.setParameters(Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                })
+            } catch (e: Exception) {
+                Log.w(TAG, "Error priming switched sink: ${e.message}")
+            } finally {
+                if (oldSink !== newSink) {
+                    oldSink.close()
+                }
+            }
+        }
+        Log.i(TAG, "Hot-swapped encoder sink -> ${newSink::class.simpleName}")
+    }
 
     suspend fun start() {
         if (!isRunning.compareAndSet(false, true)) return
@@ -79,11 +101,8 @@ class ScreenStreamEncoder(
                 dpi = dpi,
                 orientation = orientation
             )
-            session.sendMessage(
-                category = FrameConstants.CATEGORY_SCREEN,
-                type = FrameConstants.TYPE_SCREEN_CONFIG,
-                message = config
-            )
+            lastConfig = config
+            currentSink.onConfig(config)
             Log.i(TAG, "Sent ScreenConfig: ${scaledWidth}x${scaledHeight}, dpi=$dpi, fps=$safeFps, bitrate=$safeBitrate")
 
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, scaledWidth, scaledHeight).apply {
@@ -137,9 +156,10 @@ class ScreenStreamEncoder(
                 drainEncoderLoop(codec)
             }
             syncFrameJob = scope.launch(Dispatchers.IO) {
-                while (isActive && isRunning.get() && session.isEstablished) {
+                while (isActive && isRunning.get()) {
                     delay(SYNC_FRAME_INTERVAL_MS)
-                    if (!isActive || !isRunning.get() || !session.isEstablished) break
+                    if (!isActive || !isRunning.get()) break
+                    if (!currentSink.isActive) continue
                     try {
                         codec.setParameters(Bundle().apply {
                             putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
@@ -158,7 +178,7 @@ class ScreenStreamEncoder(
     private suspend fun drainEncoderLoop(codec: MediaCodec) {
         val bufferInfo = MediaCodec.BufferInfo()
         try {
-            while (coroutineContext.isActive && isRunning.get() && session.isEstablished) {
+            while (coroutineContext.isActive && isRunning.get()) {
                 val outputIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
                 if (outputIndex >= 0) {
                     try {
@@ -179,27 +199,19 @@ class ScreenStreamEncoder(
                                     nalBytes = nalBytes
                                 )
 
+                                val sink = currentSink
                                 if (isCodecConfig) {
                                     cachedCodecConfigPayload = packedPayload
-                                    session.sendRawFrame(
-                                        category = FrameConstants.CATEGORY_SCREEN,
-                                        type = FrameConstants.TYPE_SCREEN_FRAME,
-                                        streamId = 1,
-                                        rawPayload = packedPayload
-                                    )
-                                    Log.d(TAG, "Sent H.264 codec config frame (${nalBytes.size} bytes)")
-                                } else {
-                                    if (isKeyFrame) {
-                                        cachedCodecConfigPayload?.let { spsPpsPayload ->
-                                            session.sendRawFrame(
-                                                category = FrameConstants.CATEGORY_SCREEN,
-                                                type = FrameConstants.TYPE_SCREEN_FRAME,
-                                                streamId = 1,
-                                                rawPayload = spsPpsPayload
-                                            )
-                                        }
+                                    if (sink.isActive) {
+                                        sink.onCodecConfigPacket(packedPayload)
+                                        Log.d(TAG, "Sent H.264 codec config frame (${nalBytes.size} bytes)")
                                     }
-                                    session.trySendVideoFrame(packedPayload)
+                                } else if (sink.isActive) {
+                                    sink.onVideoFramePacket(
+                                        packet = packedPayload,
+                                        isKeyFrame = isKeyFrame,
+                                        cachedCodecConfig = cachedCodecConfigPayload
+                                    )
                                 }
                             }
                         }
@@ -310,6 +322,8 @@ class ScreenStreamEncoder(
         inputSurface = null
 
         cachedCodecConfigPayload = null
+        lastConfig = null
+        currentSink.close()
         Log.i(TAG, "ScreenStreamEncoder stopped.")
     }
 }

@@ -2,6 +2,9 @@ package com.personal.rc.controller.session
 
 import android.content.Context
 import android.util.Base64
+import com.personal.rc.controller.recording.Mp4StreamRecorder
+import com.personal.rc.controller.service.ControllerForegroundService
+import com.personal.rc.controller.video.H264SurfaceDecoder
 import com.personal.rc.crypto.ec.Ed25519Signer
 import com.personal.rc.network.discovery.DiscoveredAgent
 import com.personal.rc.network.discovery.NsdDiscovery
@@ -10,6 +13,10 @@ import com.personal.rc.network.session.ControllerPairingCoordinator
 import com.personal.rc.network.socket.RelayClientConnector
 import com.personal.rc.network.socket.SecureTcpClient
 import com.personal.rc.network.socket.SecureTcpServer
+import com.personal.rc.network.vault.VaultChunkDecryptor
+import com.personal.rc.network.vault.VaultCrypto
+import com.personal.rc.network.vault.VaultFileHeader
+import com.personal.rc.network.vault.VaultRelayClient
 import com.personal.rc.protocol.frame.FrameConstants
 import com.personal.rc.protocol.model.ControlGlobalAction
 import com.personal.rc.protocol.model.ControlKey
@@ -18,6 +25,7 @@ import com.personal.rc.protocol.model.ControlTap
 import com.personal.rc.protocol.model.ControlText
 import com.personal.rc.protocol.model.HeartbeatPong
 import com.personal.rc.protocol.model.KillRequest
+import com.personal.rc.protocol.model.RecordingStateMessage
 import com.personal.rc.protocol.model.ScreenConfig
 import com.personal.rc.protocol.model.ScreenStreamControl
 import com.personal.rc.protocol.model.SessionClose
@@ -37,6 +45,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetAddress
 import java.net.Socket
@@ -81,10 +91,36 @@ class ControllerSessionCoordinator(
     private val _connectionError = MutableStateFlow<String?>(null)
     val connectionError: StateFlow<String?> = _connectionError.asStateFlow()
 
+    private val _isRecordingFlow = MutableStateFlow(false)
+    val isRecordingFlow: StateFlow<Boolean> = _isRecordingFlow.asStateFlow()
+
+    private val _recordingDurationSecFlow = MutableStateFlow(0L)
+    val recordingDurationSecFlow: StateFlow<Long> = _recordingDurationSecFlow.asStateFlow()
+
+    private val _vaultSyncStatusFlow = MutableStateFlow<String?>(null)
+    val vaultSyncStatusFlow: StateFlow<String?> = _vaultSyncStatusFlow.asStateFlow()
+
+    private val _lastRecordingBannerFlow = MutableStateFlow<String?>(null)
+    val lastRecordingBannerFlow: StateFlow<String?> = _lastRecordingBannerFlow.asStateFlow()
+
     @Volatile
     private var activeSession: AuthenticatedSessionManager? = null
     private var sasConfirmationCallback: ((Boolean) -> Unit)? = null
     private var sessionJob: Job? = null
+
+    private val recorderLock = Any()
+    private var activeRecorder: Mp4StreamRecorder? = null
+    private var latestCodecConfigPacket: ByteArray? = null
+    private var recordingTimerJob: Job? = null
+
+    @Volatile
+    private var lastConnectionLabel: String? = null
+    @Volatile
+    private var lastSocketProvider: (suspend () -> Socket)? = null
+    @Volatile
+    private var manualDisconnectRequested: Boolean = false
+
+    private val vaultSyncMutex = Mutex()
 
     private val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
 
@@ -287,6 +323,9 @@ class ControllerSessionCoordinator(
     ) {
         _connectionError.value = null
         _screenConfigFlow.value = null
+        manualDisconnectRequested = false
+        lastConnectionLabel = connectionLabel
+        lastSocketProvider = socketProvider
 
         sessionJob?.cancel()
         sessionJob = scope.launch {
@@ -314,9 +353,16 @@ class ControllerSessionCoordinator(
                 _controllerState.value = ControllerState.SESSION_CONNECTED
                 android.util.Log.i("ControllerCoordinator", "Session ESTABLISHED ($connectionLabel). Starting heartbeat, video, and reader loops.")
 
+                // If background recording is enabled across a reconnect, prepare a fresh MP4 segment
+                if (_isRecordingFlow.value) {
+                    ensureRecorderSegmentOpen()
+                }
+
                 // Forward incoming raw video frames
                 videoForwardJob = launch {
                     activeSessionMgr.incomingVideoFrames.collect { frame ->
+                        cacheCodecConfigIfPresent(frame)
+                        writePacketToRecorderIfActive(frame)
                         _incomingVideoFrames.tryEmit(frame)
                     }
                 }
@@ -328,8 +374,21 @@ class ControllerSessionCoordinator(
                         type = FrameConstants.TYPE_SCREEN_CONTROL,
                         message = ScreenStreamControl(start = true)
                     )
+                    if (_isRecordingFlow.value) {
+                        activeSessionMgr.sendMessage(
+                            category = FrameConstants.CATEGORY_SCREEN,
+                            type = FrameConstants.TYPE_RECORDING_STATE,
+                            message = RecordingStateMessage(enabled = true)
+                        )
+                    }
                 } catch (e: Exception) {
                     android.util.Log.w("ControllerCoordinator", "Failed to send initial ScreenStreamControl(start=true): ${e.message}")
+                }
+
+                // Wait briefly so Agent closes any VAULT_PUSH upload after swapping sinks, then salvage Vault
+                scope.launch {
+                    delay(1_500L)
+                    syncVaultRecordings()
                 }
 
                 // Launch Heartbeat Ping Loop
@@ -385,6 +444,9 @@ class ControllerSessionCoordinator(
                                     val config = json.decodeFromString<ScreenConfig>(jsonStr)
                                     MessageValidator.validateScreenConfig(config)
                                     _screenConfigFlow.value = config
+                                    synchronized(recorderLock) {
+                                        activeRecorder?.updateDimensions(config.width, config.height)
+                                    }
                                     android.util.Log.i("ControllerCoordinator", "Received ScreenConfig: ${config.width}x${config.height} dpi=${config.dpi} orientation=${config.orientation}")
                                 }
                                 FrameConstants.TYPE_SCREEN_FRAME -> {
@@ -410,10 +472,12 @@ class ControllerSessionCoordinator(
                 if (activeSession == null) {
                     _connectionError.value = e.message ?: "Connection failed"
                 }
+                scope.launch { syncVaultRecordings() }
             } finally {
                 videoForwardJob?.cancel()
                 heartbeatJob?.cancel()
                 watchdogJob?.cancel()
+                finalizeCurrentRecordingSegment()
                 _screenConfigFlow.value = null
                 session?.close("Session teardown")
                 activeSession = null
@@ -590,6 +654,12 @@ class ControllerSessionCoordinator(
 
     fun disconnectSession() {
         android.util.Log.i("ControllerCoordinator", "disconnectSession invoked")
+        manualDisconnectRequested = true
+        lastSocketProvider = null
+        lastConnectionLabel = null
+        if (_isRecordingFlow.value) {
+            stopRecording()
+        }
         val sessionToClose = activeSession
         activeSession = null
         sessionJob?.cancel()
@@ -620,5 +690,226 @@ class ControllerSessionCoordinator(
                 }
             }
         }
+    }
+
+    fun startRecording() {
+        if (_isRecordingFlow.value) return
+        _isRecordingFlow.value = true
+        _recordingDurationSecFlow.value = 0L
+        _lastRecordingBannerFlow.value = null
+        ensureRecorderSegmentOpen()
+        ControllerForegroundService.ensureRunning(context)
+
+        recordingTimerJob?.cancel()
+        recordingTimerJob = scope.launch {
+            while (isActive && _isRecordingFlow.value) {
+                delay(1_000L)
+                if (_isRecordingFlow.value) {
+                    _recordingDurationSecFlow.value += 1L
+                }
+            }
+        }
+
+        sendRecordingState(enabled = true)
+        // Ask encoder to restart or emit fresh stream/keyframe cleanly when recording begins
+        sendScreenStreamControl(start = true)
+    }
+
+    fun stopRecording() {
+        if (!_isRecordingFlow.value) return
+        _isRecordingFlow.value = false
+        recordingTimerJob?.cancel()
+        recordingTimerJob = null
+        finalizeCurrentRecordingSegment()
+        sendRecordingState(enabled = false)
+    }
+
+    fun clearRecordingBanner() {
+        _lastRecordingBannerFlow.value = null
+    }
+
+    fun onNetworkLost() {
+        finalizeCurrentRecordingSegment()
+        activeSession?.close("Connectivity lost")
+    }
+
+    fun onNetworkRestored() {
+        scope.launch {
+            if (_isRecordingFlow.value && !manualDisconnectRequested &&
+                _controllerState.value == ControllerState.DISCONNECTED
+            ) {
+                val label = lastConnectionLabel
+                val provider = lastSocketProvider
+                if (label != null && provider != null) {
+                    delay(500L)
+                    if (_isRecordingFlow.value && !manualDisconnectRequested &&
+                        _controllerState.value == ControllerState.DISCONNECTED
+                    ) {
+                        android.util.Log.i("ControllerCoordinator", "Auto-reconnecting background recording session via $label...")
+                        launchSession(label, provider)
+                        return@launch
+                    }
+                }
+            }
+            syncVaultRecordings()
+        }
+    }
+
+    fun triggerVaultSync() {
+        scope.launch {
+            syncVaultRecordings()
+        }
+    }
+
+    suspend fun syncVaultRecordings() {
+        val relayHost = trustStore.getRelayHost()
+        val relayPort = trustStore.getRelayPort()
+        val relayToken = trustStore.getRelayToken()
+        val localIdentity = trustStore.getLocalIdentity()
+        val peerPubKey = trustStore.getPinnedPeerPublicKey()
+
+        if (!trustStore.isPaired() || relayHost.isBlank() ||
+            !RelayClientConnector.isValidToken(relayToken) ||
+            localIdentity == null || peerPubKey == null
+        ) {
+            return
+        }
+
+        vaultSyncMutex.withLock {
+            val masterKey = VaultCrypto.deriveMasterVaultKey(
+                localPublicKey = localIdentity.publicKey,
+                peerPublicKey = peerPubKey,
+                relayToken = relayToken
+            )
+
+            var files = emptyList<com.personal.rc.network.vault.VaultFileEntry>()
+            val backoffsMs = longArrayOf(1_000L, 2_000L, 4_000L, 8_000L)
+            for ((attempt, delayMs) in backoffsMs.withIndex()) {
+                try {
+                    files = VaultRelayClient.listFiles(relayHost, relayPort, relayToken)
+                    break
+                } catch (e: Exception) {
+                    android.util.Log.w("ControllerCoordinator", "Vault list attempt ${attempt + 1} failed: ${e.message}")
+                    if (attempt < backoffsMs.lastIndex) {
+                        delay(delayMs)
+                    } else {
+                        return@withLock
+                    }
+                }
+            }
+
+            if (files.isEmpty()) {
+                return@withLock
+            }
+
+            ControllerForegroundService.ensureRunning(context)
+            var savedCount = 0
+            try {
+                for ((index, entry) in files.withIndex()) {
+                    _vaultSyncStatusFlow.value = "Syncing VPS Vault (${index + 1}/${files.size})..."
+                    var deleteAfterSync = false
+                    try {
+                        VaultRelayClient.downloadFile(relayHost, relayPort, relayToken, entry.name) { input ->
+                            val header = VaultFileHeader.readFrom(input)
+                            if (header == null) {
+                                // Incomplete/empty header (< 24 bytes): safe to purge orphan file
+                                deleteAfterSync = true
+                                return@downloadFile
+                            }
+                            val fileKey = VaultCrypto.deriveFileKey(masterKey, header.fileSalt)
+                            val decryptor = VaultChunkDecryptor(fileKey)
+                            val prefix = entry.name.substringBeforeLast('.').ifBlank { "RC_VAULT" }
+                            val saved = Mp4StreamRecorder.remuxFromVaultStream(
+                                context = context,
+                                initialWidth = header.width,
+                                initialHeight = header.height,
+                                decryptor = decryptor,
+                                input = input,
+                                fileNamePrefix = prefix
+                            )
+                            if (saved) {
+                                savedCount++
+                            }
+                            deleteAfterSync = true
+                        }
+                    } catch (e: Exception) {
+                        android.util.Log.w("ControllerCoordinator", "Failed syncing vault file ${entry.name}: ${e.message}")
+                    }
+
+                    if (deleteAfterSync) {
+                        try {
+                            VaultRelayClient.deleteFile(relayHost, relayPort, relayToken, entry.name)
+                        } catch (e: Exception) {
+                            android.util.Log.w("ControllerCoordinator", "Failed deleting ${entry.name} from vault: ${e.message}")
+                        }
+                    }
+                }
+            } finally {
+                _vaultSyncStatusFlow.value = null
+            }
+
+            if (savedCount > 0) {
+                _lastRecordingBannerFlow.value = "Vault synced $savedCount recording(s) to Movies/RemoteControl & wiped VPS"
+            }
+        }
+    }
+
+    private fun sendRecordingState(enabled: Boolean) {
+        val session = activeSession ?: return
+        if (!session.isEstablished) return
+        scope.launch {
+            try {
+                session.sendMessage(
+                    category = FrameConstants.CATEGORY_SCREEN,
+                    type = FrameConstants.TYPE_RECORDING_STATE,
+                    message = RecordingStateMessage(enabled = enabled)
+                )
+            } catch (e: Exception) {
+                android.util.Log.w("ControllerCoordinator", "Failed sending RecordingStateMessage: ${e.message}")
+            }
+        }
+    }
+
+    private fun ensureRecorderSegmentOpen() {
+        synchronized(recorderLock) {
+            if (activeRecorder != null) return
+            val cfg = _screenConfigFlow.value
+            val recorder = Mp4StreamRecorder(
+                context = context,
+                width = cfg?.width ?: 432,
+                height = cfg?.height ?: 960,
+                displayNamePrefix = "RC"
+            )
+            latestCodecConfigPacket?.let { configPacket ->
+                recorder.writeEncodedPacket(configPacket)
+            }
+            activeRecorder = recorder
+        }
+    }
+
+    private fun finalizeCurrentRecordingSegment() {
+        val recorder = synchronized(recorderLock) {
+            activeRecorder.also { activeRecorder = null }
+        } ?: return
+        val savedUri = recorder.finalizeAndSave()
+        if (savedUri != null) {
+            _lastRecordingBannerFlow.value = "Saved MP4 segment to Movies/RemoteControl/"
+        }
+    }
+
+    private fun cacheCodecConfigIfPresent(frame: ByteArray) {
+        if (frame.size <= H264SurfaceDecoder.FRAME_HEADER_SIZE_BYTES) return
+        val flags = frame[8]
+        if ((flags.toInt() and H264SurfaceDecoder.FLAG_CODEC_CONFIG.toInt()) != 0) {
+            synchronized(recorderLock) {
+                latestCodecConfigPacket = frame
+            }
+        }
+    }
+
+    private fun writePacketToRecorderIfActive(frame: ByteArray) {
+        if (!_isRecordingFlow.value) return
+        val recorder = synchronized(recorderLock) { activeRecorder } ?: return
+        recorder.writeEncodedPacket(frame)
     }
 }

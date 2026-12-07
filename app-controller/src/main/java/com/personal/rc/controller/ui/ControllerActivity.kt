@@ -1,9 +1,14 @@
 package com.personal.rc.controller.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -40,6 +45,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.personal.rc.controller.service.ControllerForegroundService
 import com.personal.rc.controller.session.ControllerSessionCoordinator
 import com.personal.rc.controller.session.ControllerState
 import com.personal.rc.controller.viewmodel.ControllerViewModel
@@ -49,8 +55,20 @@ class ControllerActivity : ComponentActivity() {
 
     private val viewModel: ControllerViewModel by viewModels()
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
 
         setContent {
             MaterialTheme {
@@ -72,6 +90,7 @@ class ControllerActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.sessionCoordinator.trustStore.syncFlows()
+        viewModel.sessionCoordinator.triggerVaultSync()
     }
 }
 
@@ -83,6 +102,10 @@ fun ControllerDashboardScreen(sessionCoordinator: ControllerSessionCoordinator) 
     val isPaired by sessionCoordinator.trustStore.isPairedFlow.collectAsState()
     val pinnedPeerName by sessionCoordinator.trustStore.pinnedPeerNameFlow.collectAsState()
     val connectionError by sessionCoordinator.connectionError.collectAsState()
+    val isRecording by sessionCoordinator.isRecordingFlow.collectAsState()
+    val recordingDurationSec by sessionCoordinator.recordingDurationSecFlow.collectAsState()
+    val vaultSyncStatus by sessionCoordinator.vaultSyncStatusFlow.collectAsState()
+    val lastRecordingBanner by sessionCoordinator.lastRecordingBannerFlow.collectAsState()
     val savedRelayHost by sessionCoordinator.trustStore.relayHostFlow.collectAsState()
     val savedRelayPort by sessionCoordinator.trustStore.relayPortFlow.collectAsState()
     val savedRelayToken by sessionCoordinator.trustStore.relayTokenFlow.collectAsState()
@@ -166,7 +189,71 @@ fun ControllerDashboardScreen(sessionCoordinator: ControllerSessionCoordinator) 
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(16.dp))
+
+            if (isRecording) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFFEBEE))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "● Background Recording (${ControllerForegroundService.formatDuration(recordingDurationSec)})",
+                                color = Color(0xFFB71C1C),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp
+                            )
+                            Text(
+                                text = "Waiting for network/reconnect to resume live stream...",
+                                fontSize = 12.sp,
+                                color = Color(0xFF7F0000)
+                            )
+                        }
+                        Button(
+                            onClick = { sessionCoordinator.stopRecording() },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F))
+                        ) {
+                            Text("Stop Rec")
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            if (vaultSyncStatus != null || lastRecordingBanner != null) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFE3F2FD))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = vaultSyncStatus ?: lastRecordingBanner ?: "",
+                            fontSize = 13.sp,
+                            color = Color(0xFF0D47A1),
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (vaultSyncStatus == null && lastRecordingBanner != null) {
+                            OutlinedButton(onClick = { sessionCoordinator.clearRecordingBanner() }) {
+                                Text("Dismiss")
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -320,6 +407,23 @@ fun ControllerDashboardScreen(sessionCoordinator: ControllerSessionCoordinator) 
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(if (isPaired) "Connect via Relay" else "Pair via Relay")
+                    }
+                    if (isPaired) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = {
+                                val port = relayPortInput.toIntOrNull() ?: TrustStore.DEFAULT_RELAY_PORT
+                                sessionCoordinator.trustStore.saveRelayConfig(
+                                    host = relayHostInput,
+                                    port = port,
+                                    token = relayTokenInput
+                                )
+                                sessionCoordinator.triggerVaultSync()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Sync Encrypted Vault")
+                        }
                     }
                 }
             }

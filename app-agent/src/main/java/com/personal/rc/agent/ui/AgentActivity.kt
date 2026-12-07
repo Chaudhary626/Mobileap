@@ -157,10 +157,12 @@ fun AgentScreen(
     val isScreenCaptureGranted by AgentForegroundService.isScreenCaptureGranted.collectAsState()
     val relayState by AgentForegroundService.relayState.collectAsState()
     val relayErrorMessage by AgentForegroundService.relayErrorMessage.collectAsState()
+    val vaultFailoverActive by AgentForegroundService.vaultFailoverActive.collectAsState()
     val savedRelayHost by trustStore.relayHostFlow.collectAsState()
     val savedRelayPort by trustStore.relayPortFlow.collectAsState()
     val savedRelayToken by trustStore.relayTokenFlow.collectAsState()
     val relayEnabled by trustStore.relayEnabledFlow.collectAsState()
+    val guardModeEnabled by trustStore.guardModeEnabledFlow.collectAsState()
 
     var hostInput by remember { mutableStateOf(savedRelayHost) }
     var portInput by remember { mutableStateOf(savedRelayPort.toString()) }
@@ -452,6 +454,49 @@ fun AgentScreen(
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("Save")
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "Guard Mode (Offline Triggers)",
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 14.sp
+                            )
+                            Text(
+                                text = "Auto-stream unlock, USB OTG, or app opens directly to encrypted VPS Vault when offline",
+                                fontSize = 11.sp,
+                                color = Color.Gray
+                            )
+                        }
+                        Switch(
+                            checked = guardModeEnabled,
+                            onCheckedChange = { checked ->
+                                trustStore.setGuardModeEnabled(checked)
+                            }
+                        )
+                    }
+
+                    if (vaultFailoverActive) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFFFFEBEE))
+                        ) {
+                            Text(
+                                text = "VPS Vault Failover Active (RAM-only encrypted stream)",
+                                color = Color(0xFFB71C1C),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
                         }
                     }
                 }

@@ -13,6 +13,7 @@ LimitNOFILE=65536
 Environment=PYTHONUNBUFFERED=1
 Environment=RELAY_HOST=0.0.0.0
 Environment=RELAY_PORT=52443
+Environment=RC_VAULT_DIR=/var/lib/rc-relay/vault
 
 [Install]
 WantedBy=multi-user.target

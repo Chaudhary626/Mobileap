@@ -23,6 +23,7 @@ import com.personal.rc.protocol.model.HeartbeatPing
 import com.personal.rc.protocol.model.HeartbeatPong
 import com.personal.rc.protocol.model.KillRequest
 import com.personal.rc.protocol.model.ProtocolMessage
+import com.personal.rc.protocol.model.RecordingStateMessage
 import com.personal.rc.protocol.model.RekeyRequest
 import com.personal.rc.protocol.model.RekeyResponse
 import com.personal.rc.protocol.model.ScreenConfig
@@ -485,6 +486,7 @@ class AuthenticatedSessionManager(
             FrameConstants.CATEGORY_SCREEN -> when (header.type) {
                 FrameConstants.TYPE_SCREEN_CONFIG -> json.decodeFromString<ScreenConfig>(jsonStr)
                 FrameConstants.TYPE_SCREEN_CONTROL -> json.decodeFromString<ScreenStreamControl>(jsonStr)
+                FrameConstants.TYPE_RECORDING_STATE -> json.decodeFromString<RecordingStateMessage>(jsonStr)
                 else -> null
             }
             FrameConstants.CATEGORY_KILL -> when (header.type) {

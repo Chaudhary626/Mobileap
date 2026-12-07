@@ -32,6 +32,7 @@ class TrustStore(
         private const val KEY_RELAY_PORT = "relay_port"
         private const val KEY_RELAY_TOKEN = "relay_token"
         private const val KEY_RELAY_ENABLED = "relay_enabled"
+        private const val KEY_GUARD_MODE_ENABLED = "guard_mode_enabled"
         const val DEFAULT_RELAY_PORT = 52443
 
         private val _isPairedFlow = MutableStateFlow(false)
@@ -51,6 +52,9 @@ class TrustStore(
 
         private val _relayEnabledFlow = MutableStateFlow(false)
         val relayEnabledFlow: StateFlow<Boolean> = _relayEnabledFlow.asStateFlow()
+
+        private val _guardModeEnabledFlow = MutableStateFlow(false)
+        val guardModeEnabledFlow: StateFlow<Boolean> = _guardModeEnabledFlow.asStateFlow()
     }
 
     val isPairedFlow: StateFlow<Boolean> get() = Companion.isPairedFlow
@@ -59,6 +63,7 @@ class TrustStore(
     val relayPortFlow: StateFlow<Int> get() = Companion.relayPortFlow
     val relayTokenFlow: StateFlow<String> get() = Companion.relayTokenFlow
     val relayEnabledFlow: StateFlow<Boolean> get() = Companion.relayEnabledFlow
+    val guardModeEnabledFlow: StateFlow<Boolean> get() = Companion.guardModeEnabledFlow
 
     private val sharedPreferences: SharedPreferences by lazy {
         val masterKey = MasterKey.Builder(context, AndroidKeyStoreManager.MASTER_KEY_ALIAS)
@@ -87,6 +92,7 @@ class TrustStore(
             _relayPortFlow.value = getRelayPort()
             _relayTokenFlow.value = getRelayToken()
             _relayEnabledFlow.value = isRelayEnabled()
+            _guardModeEnabledFlow.value = isGuardModeEnabled()
         } catch (_: Exception) {}
     }
 
@@ -233,6 +239,19 @@ class TrustStore(
     }
 
     @Synchronized
+    fun isGuardModeEnabled(): Boolean {
+        return sharedPreferences.getBoolean(KEY_GUARD_MODE_ENABLED, false)
+    }
+
+    @Synchronized
+    fun setGuardModeEnabled(enabled: Boolean) {
+        sharedPreferences.edit()
+            .putBoolean(KEY_GUARD_MODE_ENABLED, enabled)
+            .apply()
+        _guardModeEnabledFlow.value = enabled
+    }
+
+    @Synchronized
     fun unpair() {
         sharedPreferences.edit()
             .remove(KEY_PEER_PUB)
@@ -256,5 +275,6 @@ class TrustStore(
         _relayPortFlow.value = DEFAULT_RELAY_PORT
         _relayTokenFlow.value = ""
         _relayEnabledFlow.value = false
+        _guardModeEnabledFlow.value = false
     }
 }
