@@ -8,6 +8,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
@@ -21,6 +22,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
@@ -37,9 +39,9 @@ class ScreenStreamEncoder(
     private val mediaProjection: MediaProjection,
     private val session: AuthenticatedSessionManager,
     private val scope: CoroutineScope,
-    private val maxFps: Int = 20,
-    private val bitrateBps: Int = 1_500_000,
-    private val scale: Float = 0.5f,
+    private val maxFps: Int = 15,
+    private val bitrateBps: Int = 600_000,
+    private val scale: Float = 0.4f,
     private val onProjectionStopped: () -> Unit = {}
 ) {
     companion object {
@@ -47,6 +49,8 @@ class ScreenStreamEncoder(
         const val FLAG_KEY_FRAME: Byte = 0x01
         const val FLAG_CODEC_CONFIG: Byte = 0x02
         const val FRAME_HEADER_SIZE_BYTES = 9 // 8-byte presentationTimeUs + 1-byte flags
+        private const val SYNC_FRAME_INTERVAL_MS = 500L
+        private const val REPEAT_PREVIOUS_FRAME_AFTER_US = 100_000L
     }
 
     private val isRunning = AtomicBoolean(false)
@@ -54,6 +58,7 @@ class ScreenStreamEncoder(
     private var inputSurface: Surface? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var drainJob: Job? = null
+    private var syncFrameJob: Job? = null
     private var cachedCodecConfigPayload: ByteArray? = null
     private var projectionCallback: MediaProjection.Callback? = null
 
@@ -86,11 +91,22 @@ class ScreenStreamEncoder(
                 setInteger(MediaFormat.KEY_BIT_RATE, safeBitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_PREVIOUS_FRAME_AFTER_US)
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
             }
 
             val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             mediaCodec = codec
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            try {
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (e: Exception) {
+                Log.w(TAG, "CBR configure failed (${e.message}), retrying with VBR...")
+                format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
             val surface = codec.createInputSurface()
             inputSurface = surface
             codec.start()
@@ -119,6 +135,17 @@ class ScreenStreamEncoder(
 
             drainJob = scope.launch(Dispatchers.IO) {
                 drainEncoderLoop(codec)
+            }
+            syncFrameJob = scope.launch(Dispatchers.IO) {
+                while (isActive && isRunning.get() && session.isEstablished) {
+                    delay(SYNC_FRAME_INTERVAL_MS)
+                    if (!isActive || !isRunning.get() || !session.isEstablished) break
+                    try {
+                        codec.setParameters(Bundle().apply {
+                            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                        })
+                    } catch (_: Exception) {}
+                }
             }
             Log.i(TAG, "ScreenStreamEncoder started successfully.")
         } catch (e: Exception) {
@@ -252,6 +279,8 @@ class ScreenStreamEncoder(
 
         drainJob?.cancel()
         drainJob = null
+        syncFrameJob?.cancel()
+        syncFrameJob = null
 
         try {
             virtualDisplay?.release()

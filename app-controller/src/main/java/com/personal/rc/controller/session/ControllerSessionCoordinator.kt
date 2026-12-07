@@ -73,7 +73,7 @@ class ControllerSessionCoordinator(
 
     private val _incomingVideoFrames = MutableSharedFlow<ByteArray>(
         replay = 0,
-        extraBufferCapacity = 4,
+        extraBufferCapacity = 8,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
     val incomingVideoFrames: SharedFlow<ByteArray> = _incomingVideoFrames.asSharedFlow()
@@ -425,9 +425,9 @@ class ControllerSessionCoordinator(
 
     fun sendScreenStreamControl(
         start: Boolean,
-        maxFps: Int = 20,
-        bitrateBps: Int = 1_500_000,
-        scale: Float = 0.5f
+        maxFps: Int = 15,
+        bitrateBps: Int = 600_000,
+        scale: Float = 0.4f
     ) {
         val session = activeSession ?: return
         if (!session.isEstablished) return

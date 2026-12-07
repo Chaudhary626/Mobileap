@@ -105,12 +105,12 @@ class AuthenticatedSessionManager(
 
     private val writeMutex = Mutex()
     private val videoSendScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val videoFrameChannel = Channel<ByteArray>(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val videoFrameChannel = Channel<ByteArray>(capacity = 5, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private var videoSenderJob: Job? = null
 
     private val _incomingVideoFrames = MutableSharedFlow<ByteArray>(
         replay = 0,
-        extraBufferCapacity = 4,
+        extraBufferCapacity = 8,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
     val incomingVideoFrames: SharedFlow<ByteArray> = _incomingVideoFrames.asSharedFlow()

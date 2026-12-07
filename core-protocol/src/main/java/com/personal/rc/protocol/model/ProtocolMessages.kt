@@ -149,9 +149,9 @@ data class ScreenConfig(
 @Serializable
 data class ScreenStreamControl(
     val start: Boolean,
-    val maxFps: Int = 20,
-    val bitrateBps: Int = 1_500_000,
-    val scale: Float = 0.5f
+    val maxFps: Int = 15,
+    val bitrateBps: Int = 600_000,
+    val scale: Float = 0.4f
 ) : ProtocolMessage
 
 // ---------------------- EMERGENCY / KILL SWITCH ----------------------
