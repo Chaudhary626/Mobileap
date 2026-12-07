@@ -180,6 +180,18 @@ fun AgentScreen(
         }
     }
 
+    var isMicPermissionGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        isMicPermissionGranted = granted
+    }
+
     val requestScreenCapture: () -> Unit = remember(context, mediaProjectionLauncher) {
         {
             val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -340,6 +352,45 @@ fun AgentScreen(
                                 "Grant Screen Capture Permission"
                             }
                         )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isMicPermissionGranted) Color(0xFFE8F5E9) else Color(0xFFFFF3E0)
+                )
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = if (isMicPermissionGranted) {
+                            "Microphone Audio: Permission Granted"
+                        } else {
+                            "Microphone Audio: Permission Not Granted"
+                        },
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 16.sp
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = if (isMicPermissionGranted) {
+                            "RECORD_AUDIO granted. Controller can listen to live microphone audio when requested."
+                        } else {
+                            "Grant microphone access so Controller can listen to live audio or record with sound."
+                        },
+                        fontSize = 13.sp
+                    )
+                    if (!isMicPermissionGranted) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Button(
+                            onClick = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Grant Microphone Permission")
+                        }
                     }
                 }
             }

@@ -25,6 +25,7 @@ object FrameConstants {
     const val CATEGORY_FILE: Byte = 0x07
     const val CATEGORY_SYSTEM: Byte = 0x08
     const val CATEGORY_KILL: Byte = 0x09
+    const val CATEGORY_AUDIO: Byte = 0x0A
     const val CATEGORY_CLOSE: Byte = 0x0F
 
     // Message Types
@@ -48,11 +49,15 @@ object FrameConstants {
     const val TYPE_CONTROL_KEY: Byte = 0x03
     const val TYPE_CONTROL_TEXT: Byte = 0x04
     const val TYPE_CONTROL_GLOBAL_ACTION: Byte = 0x05
+    const val TYPE_CONTROL_MODE: Byte = 0x06
 
     const val TYPE_SCREEN_CONFIG: Byte = 0x01
     const val TYPE_SCREEN_FRAME: Byte = 0x02
     const val TYPE_SCREEN_CONTROL: Byte = 0x03
     const val TYPE_RECORDING_STATE: Byte = 0x04
+
+    const val TYPE_AUDIO_CONTROL: Byte = 0x01
+    const val TYPE_AUDIO_FRAME: Byte = 0x02
 
     const val TYPE_KILL_REQUEST: Byte = 0x01
     const val TYPE_KILL_CONFIRM: Byte = 0x02

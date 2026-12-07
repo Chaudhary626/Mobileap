@@ -350,12 +350,15 @@ class ProtocolUnitTest {
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_CONTROL, FrameConstants.TYPE_CONTROL_KEY)
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_CONTROL, FrameConstants.TYPE_CONTROL_TEXT)
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_CONTROL, FrameConstants.TYPE_CONTROL_GLOBAL_ACTION)
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_CONTROL, FrameConstants.TYPE_CONTROL_MODE)
 
-        // Unlocked Screen types
+        // Unlocked Screen & Audio types
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_SCREEN_CONFIG)
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_SCREEN_FRAME)
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_SCREEN_CONTROL)
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_RECORDING_STATE)
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_AUDIO, FrameConstants.TYPE_AUDIO_CONTROL)
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_AUDIO, FrameConstants.TYPE_AUDIO_FRAME)
     }
 
     @Test(expected = SecurityException::class)
@@ -366,6 +369,11 @@ class ProtocolUnitTest {
     @Test(expected = SecurityException::class)
     fun testMessageAuthorizerRejectsUnknownScreenType() {
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, 99.toByte())
+    }
+
+    @Test(expected = SecurityException::class)
+    fun testMessageAuthorizerRejectsUnknownAudioType() {
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_AUDIO, 99.toByte())
     }
 
     @Test(expected = SecurityException::class)
@@ -523,5 +531,40 @@ class ProtocolUnitTest {
         val encoded = json.encodeToString(msg)
         val decoded = json.decodeFromString<com.personal.rc.protocol.model.RecordingStateMessage>(encoded)
         assertEquals(true, decoded.enabled)
+    }
+
+    @Test
+    fun testControlModeAndAudioMessagesValidationAndRoundtrip() {
+        val json = Json { ignoreUnknownKeys = true }
+
+        val ctrlMode: ProtocolMessage = com.personal.rc.protocol.model.ControlModeMessage(enabled = false)
+        val decodedCtrl = json.decodeFromString<com.personal.rc.protocol.model.ControlModeMessage>(
+            json.encodeToString(ctrlMode)
+        )
+        assertEquals(false, decodedCtrl.enabled)
+
+        val audioCtrl = com.personal.rc.protocol.model.AudioControlMessage(enabled = true, sampleRateHz = 16_000)
+        MessageValidator.validateAudioControl(audioCtrl)
+        val decodedAudioCtrl = json.decodeFromString<com.personal.rc.protocol.model.AudioControlMessage>(
+            json.encodeToString(audioCtrl as ProtocolMessage)
+        )
+        assertEquals(true, decodedAudioCtrl.enabled)
+        assertEquals(16_000, decodedAudioCtrl.sampleRateHz)
+
+        val pcm = ByteArray(2048) { (it % 127).toByte() }
+        val audioFrame = com.personal.rc.protocol.model.AudioFrameMessage(
+            timestampUs = 987_654_321L,
+            pcmBytes = pcm
+        )
+        val binary = audioFrame.encodeToBinary()
+        val decodedFrame = com.personal.rc.protocol.model.AudioFrameMessage.decodeFromBinary(binary)
+        assertEquals(audioFrame, decodedFrame)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun testAudioControlOutOfRangeSampleRateRejected() {
+        MessageValidator.validateAudioControl(
+            com.personal.rc.protocol.model.AudioControlMessage(enabled = true, sampleRateHz = 4_000)
+        )
     }
 }

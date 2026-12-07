@@ -1,6 +1,8 @@
 package com.personal.rc.protocol.model
 
 import kotlinx.serialization.Serializable
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 @Serializable
 sealed interface ProtocolMessage
@@ -133,6 +135,60 @@ data class ControlGlobalAction(
             ACTION_NOTIFICATIONS,
             ACTION_LOCK_SCREEN
         )
+    }
+}
+
+@Serializable
+data class ControlModeMessage(
+    val enabled: Boolean
+) : ProtocolMessage
+
+// ---------------------- AUDIO STREAMING ----------------------
+
+@Serializable
+data class AudioControlMessage(
+    val enabled: Boolean,
+    val sampleRateHz: Int = 16000
+) : ProtocolMessage
+
+@Serializable
+data class AudioFrameMessage(
+    val timestampUs: Long,
+    val pcmBytes: ByteArray
+) : ProtocolMessage {
+    fun encodeToBinary(): ByteArray {
+        val out = ByteBuffer.allocate(HEADER_SIZE_BYTES + pcmBytes.size)
+            .order(ByteOrder.BIG_ENDIAN)
+        out.putLong(timestampUs)
+        out.put(pcmBytes)
+        return out.array()
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is AudioFrameMessage) return false
+        return timestampUs == other.timestampUs && pcmBytes.contentEquals(other.pcmBytes)
+    }
+
+    override fun hashCode(): Int {
+        var result = timestampUs.hashCode()
+        result = 31 * result + pcmBytes.contentHashCode()
+        return result
+    }
+
+    companion object {
+        const val HEADER_SIZE_BYTES = 8
+
+        fun decodeFromBinary(bytes: ByteArray): AudioFrameMessage {
+            require(bytes.size >= HEADER_SIZE_BYTES) {
+                "AudioFrameMessage binary payload too short: ${bytes.size}"
+            }
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+            val timestampUs = buf.long
+            val pcm = ByteArray(bytes.size - HEADER_SIZE_BYTES)
+            buf.get(pcm)
+            return AudioFrameMessage(timestampUs = timestampUs, pcmBytes = pcm)
+        }
     }
 }
 

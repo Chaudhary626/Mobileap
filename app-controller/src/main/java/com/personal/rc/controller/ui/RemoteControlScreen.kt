@@ -47,9 +47,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -72,6 +74,9 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
     val isRecording by sessionCoordinator.isRecordingFlow.collectAsState()
     val recordingDurationSec by sessionCoordinator.recordingDurationSecFlow.collectAsState()
     val vaultSyncStatus by sessionCoordinator.vaultSyncStatusFlow.collectAsState()
+    val isControlEnabled by sessionCoordinator.isControlEnabledFlow.collectAsState()
+    val isAudioListening by sessionCoordinator.isAudioListeningFlow.collectAsState()
+    val currentControlEnabled by rememberUpdatedState(isControlEnabled)
     val decoder = remember { H264SurfaceDecoder() }
     val scope = rememberCoroutineScope()
 
@@ -79,6 +84,14 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
     var showTextDialog by remember { mutableStateOf(false) }
     var textToSend by remember { mutableStateOf("") }
     var showKillDialog by remember { mutableStateOf(false) }
+    var showViewOnlyHint by remember { mutableStateOf(false) }
+
+    LaunchedEffect(showViewOnlyHint) {
+        if (showViewOnlyHint) {
+            kotlinx.coroutines.delay(1_800L)
+            showViewOnlyHint = false
+        }
+    }
 
     LaunchedEffect(decoder) {
         sessionCoordinator.incomingVideoFrames.collect { frameBytes ->
@@ -153,7 +166,9 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
 
                             val boxWidth = surfaceBoxSize.width.toFloat()
                             val boxHeight = surfaceBoxSize.height.toFloat()
-                            if (boxWidth > 0f && boxHeight > 0f) {
+                            if (!currentControlEnabled) {
+                                showViewOnlyHint = true
+                            } else if (boxWidth > 0f && boxHeight > 0f) {
                                 val startX = (startPos.x / boxWidth).coerceIn(0.0f, 1.0f)
                                 val startY = (startPos.y / boxHeight).coerceIn(0.0f, 1.0f)
                                 val endX = (lastPos.x / boxWidth).coerceIn(0.0f, 1.0f)
@@ -229,6 +244,24 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
                 }
             }
 
+            if (!isControlEnabled) {
+                Surface(
+                    color = Color(0xCCEF6C00),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 12.dp)
+                ) {
+                    Text(
+                        text = if (showViewOnlyHint) "View-Only Mode — tap Control ON to interact" else "VIEW ONLY",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
             if (isRecording) {
                 Surface(
                     color = Color(0xCCD32F2F),
@@ -271,56 +304,136 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
             contentColor = Color.White,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                IconButton(onClick = { sessionCoordinator.sendGlobalAction(ControlGlobalAction.ACTION_BACK) }) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                }
-                IconButton(onClick = { sessionCoordinator.sendGlobalAction(ControlGlobalAction.ACTION_HOME) }) {
-                    Icon(Icons.Default.Home, contentDescription = "Home")
-                }
-                IconButton(onClick = { sessionCoordinator.sendGlobalAction(ControlGlobalAction.ACTION_RECENTS) }) {
-                    Icon(Icons.Default.Apps, contentDescription = "Recents")
-                }
-                IconButton(onClick = { sessionCoordinator.sendGlobalAction(ControlGlobalAction.ACTION_NOTIFICATIONS) }) {
-                    Icon(Icons.Default.Notifications, contentDescription = "Notifications")
-                }
-                IconButton(onClick = { showTextDialog = true }) {
-                    Icon(Icons.Default.Keyboard, contentDescription = "Type Text")
-                }
-                Surface(
-                    color = if (isRecording) Color(0xFFD32F2F) else Color(0xFF3A3A3C),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.clickable {
-                        if (isRecording) {
-                            sessionCoordinator.stopRecording()
-                        } else {
-                            sessionCoordinator.startRecording()
-                        }
-                    }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = if (isRecording) "■ STOP" else "● REC",
-                        color = Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                    )
+                    Surface(
+                        color = if (isControlEnabled) Color(0xFF2E7D32) else Color(0xFFEF6C00),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.clickable {
+                            sessionCoordinator.setControlEnabled(!isControlEnabled)
+                        }
+                    ) {
+                        Text(
+                            text = if (isControlEnabled) "Control ON" else "View Only",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    Surface(
+                        color = if (isAudioListening) Color(0xFF00796B) else Color(0xFF3A3A3C),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.clickable {
+                            sessionCoordinator.setAudioListening(!isAudioListening)
+                        }
+                    ) {
+                        Text(
+                            text = if (isAudioListening) "\uD83D\uDD0A Mic ON" else "\uD83D\uDD07 Mic OFF",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    Surface(
+                        color = if (isRecording) Color(0xFFD32F2F) else Color(0xFF3A3A3C),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.clickable {
+                            if (isRecording) {
+                                sessionCoordinator.stopRecording()
+                            } else {
+                                sessionCoordinator.startRecording()
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = if (isRecording) "■ STOP" else "● REC",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
                 }
-                IconButton(onClick = { sessionCoordinator.disconnectSession() }) {
-                    Icon(Icons.Default.Close, contentDescription = "Disconnect")
-                }
-                IconButton(onClick = { showKillDialog = true }) {
-                    Icon(
-                        Icons.Default.Warning,
-                        contentDescription = "Emergency Kill Switch",
-                        tint = Color(0xFFFF5252)
-                    )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val navAlpha = if (isControlEnabled) 1f else 0.35f
+                    IconButton(
+                        enabled = isControlEnabled,
+                        onClick = { sessionCoordinator.sendGlobalAction(ControlGlobalAction.ACTION_BACK) }
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back",
+                            modifier = Modifier.alpha(navAlpha)
+                        )
+                    }
+                    IconButton(
+                        enabled = isControlEnabled,
+                        onClick = { sessionCoordinator.sendGlobalAction(ControlGlobalAction.ACTION_HOME) }
+                    ) {
+                        Icon(
+                            Icons.Default.Home,
+                            contentDescription = "Home",
+                            modifier = Modifier.alpha(navAlpha)
+                        )
+                    }
+                    IconButton(
+                        enabled = isControlEnabled,
+                        onClick = { sessionCoordinator.sendGlobalAction(ControlGlobalAction.ACTION_RECENTS) }
+                    ) {
+                        Icon(
+                            Icons.Default.Apps,
+                            contentDescription = "Recents",
+                            modifier = Modifier.alpha(navAlpha)
+                        )
+                    }
+                    IconButton(
+                        enabled = isControlEnabled,
+                        onClick = { sessionCoordinator.sendGlobalAction(ControlGlobalAction.ACTION_NOTIFICATIONS) }
+                    ) {
+                        Icon(
+                            Icons.Default.Notifications,
+                            contentDescription = "Notifications",
+                            modifier = Modifier.alpha(navAlpha)
+                        )
+                    }
+                    IconButton(
+                        enabled = isControlEnabled,
+                        onClick = { showTextDialog = true }
+                    ) {
+                        Icon(
+                            Icons.Default.Keyboard,
+                            contentDescription = "Type Text",
+                            modifier = Modifier.alpha(navAlpha)
+                        )
+                    }
+                    IconButton(onClick = { sessionCoordinator.disconnectSession() }) {
+                        Icon(Icons.Default.Close, contentDescription = "Disconnect")
+                    }
+                    IconButton(onClick = { showKillDialog = true }) {
+                        Icon(
+                            Icons.Default.Warning,
+                            contentDescription = "Emergency Kill Switch",
+                            tint = Color(0xFFFF5252)
+                        )
+                    }
                 }
             }
         }

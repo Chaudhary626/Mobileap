@@ -1,5 +1,6 @@
 package com.personal.rc.agent.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,6 +9,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.usb.UsbManager
 import android.media.projection.MediaProjection
@@ -15,6 +17,8 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.personal.rc.agent.audio.MicAudioCapturer
 import com.personal.rc.agent.input.RemoteAccessibilityService
 import com.personal.rc.agent.screen.LiveSessionFrameSink
 import com.personal.rc.agent.screen.ScreenStreamEncoder
@@ -26,8 +30,10 @@ import com.personal.rc.network.socket.RelayClientConnector
 import com.personal.rc.network.socket.SecureTcpServer
 import com.personal.rc.network.vault.VaultCrypto
 import com.personal.rc.protocol.frame.FrameConstants
+import com.personal.rc.protocol.model.AudioControlMessage
 import com.personal.rc.protocol.model.ControlGlobalAction
 import com.personal.rc.protocol.model.ControlKey
+import com.personal.rc.protocol.model.ControlModeMessage
 import com.personal.rc.protocol.model.ControlSwipe
 import com.personal.rc.protocol.model.ControlTap
 import com.personal.rc.protocol.model.ControlText
@@ -138,6 +144,12 @@ class AgentForegroundService : Service() {
 
     @Volatile
     private var activeScreenEncoder: ScreenStreamEncoder? = null
+
+    @Volatile
+    private var activeMicCapturer: MicAudioCapturer? = null
+
+    @Volatile
+    private var isControlAllowed: Boolean = true
 
     @Volatile
     private var lastGuardTriggerMs: Long = 0L
@@ -324,6 +336,7 @@ class AgentForegroundService : Service() {
             try {
                 val authSuccess = session.respondAgentSession()
                 if (authSuccess) {
+                    isControlAllowed = true
                     _serviceState.value = AgentServiceState.SESSION_ACTIVE
                     android.util.Log.i("AgentService", "Mutual authentication succeeded. Session ESTABLISHED. State -> SESSION_ACTIVE")
 
@@ -375,6 +388,7 @@ class AgentForegroundService : Service() {
                                             android.util.Log.w("AgentService", "EMERGENCY KILL SWITCH ACTIVATED! Wiping all trust store keys.")
                                             cleanSessionClose = true
                                             _isRemoteRecordingActive.value = false
+                                            stopMicCapture()
                                             stopScreenStreaming()
                                             try { activeMediaProjection?.stop() } catch (_: Exception) {}
                                             activeMediaProjection = null
@@ -400,6 +414,11 @@ class AgentForegroundService : Service() {
                                     FrameConstants.TYPE_RECORDING_STATE -> handleRecordingState(payload)
                                 }
                             }
+                            FrameConstants.CATEGORY_AUDIO -> {
+                                if (header.type == FrameConstants.TYPE_AUDIO_CONTROL) {
+                                    handleAudioControl(session, payload)
+                                }
+                            }
                             FrameConstants.CATEGORY_CLOSE -> {
                                 android.util.Log.i("AgentService", "Received SessionClose message from Controller. Closing session.")
                                 cleanSessionClose = true
@@ -420,6 +439,8 @@ class AgentForegroundService : Service() {
                 session.close("Session exception: ${e.message}")
             } finally {
                 watchdogJob?.cancel()
+                stopMicCapture()
+                isControlAllowed = true
                 session.close("Session loop ended")
                 val nextState = if (trustStore.isPaired()) AgentServiceState.READY_PAIRED else AgentServiceState.PAIRING_MODE
                 _serviceState.value = nextState
@@ -443,6 +464,23 @@ class AgentForegroundService : Service() {
     }
 
     private fun handleControlFrame(type: Byte, payload: ByteArray) {
+        val jsonStr = String(payload, Charsets.UTF_8)
+        if (type == FrameConstants.TYPE_CONTROL_MODE) {
+            try {
+                val mode = json.decodeFromString<ControlModeMessage>(jsonStr)
+                isControlAllowed = mode.enabled
+                android.util.Log.i("AgentService", "Remote control lock updated -> enabled=$isControlAllowed")
+            } catch (e: Exception) {
+                android.util.Log.w("AgentService", "Invalid ControlModeMessage payload: ${e.message}")
+            }
+            return
+        }
+
+        if (!isControlAllowed) {
+            android.util.Log.d("AgentService", "Dropped control command type=$type: View-Only mode active")
+            return
+        }
+
         val accessibilityService = RemoteAccessibilityService.instance
         if (accessibilityService == null) {
             SecurityAuditLogger.log(
@@ -455,7 +493,6 @@ class AgentForegroundService : Service() {
             return
         }
 
-        val jsonStr = String(payload, Charsets.UTF_8)
         try {
             when (type) {
                 FrameConstants.TYPE_CONTROL_TAP -> {
@@ -571,6 +608,51 @@ class AgentForegroundService : Service() {
             activeMediaProjection = null
             clearMediaProjectionPermission()
         }
+    }
+
+    private fun handleAudioControl(session: AuthenticatedSessionManager, payload: ByteArray) {
+        val ctrl = try {
+            json.decodeFromString<AudioControlMessage>(String(payload, Charsets.UTF_8)).also {
+                MessageValidator.validateAudioControl(it)
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("AgentService", "Invalid AudioControlMessage payload: ${e.message}")
+            return
+        }
+
+        if (!ctrl.enabled) {
+            stopMicCapture()
+            return
+        }
+
+        stopMicCapture()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            android.util.Log.w("AgentService", "Ignoring AudioControl(enabled=true): RECORD_AUDIO not granted.")
+            return
+        }
+
+        val capturer = MicAudioCapturer(
+            context = applicationContext,
+            session = session,
+            scope = serviceScope,
+            sampleRateHz = ctrl.sampleRateHz
+        )
+        activeMicCapturer = capturer
+        refreshForegroundNotification("Agent microphone audio streaming active")
+        if (!capturer.start()) {
+            stopMicCapture()
+        }
+    }
+
+    private fun stopMicCapture() {
+        val capturer = activeMicCapturer ?: return
+        activeMicCapturer = null
+        capturer.stop()
+        refreshForegroundNotification(
+            if (activeScreenEncoder != null) "Agent screen streaming active" else "Agent listening for connections..."
+        )
     }
 
     private fun handleRecordingState(payload: ByteArray) {
@@ -719,22 +801,27 @@ class AgentForegroundService : Service() {
     }
 
     private fun startForegroundConnectedDevice(text: String) {
-        val notification = buildNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
+        refreshForegroundNotification(text)
     }
 
     private fun upgradeForegroundServiceForMediaProjection(text: String = "Agent screen streaming active") {
+        refreshForegroundNotification(text)
+    }
+
+    private fun refreshForegroundNotification(text: String) {
         val notification = buildNotification(text)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
+            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            if (activeMediaProjection != null || activeScreenEncoder != null) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                activeMicCapturer != null &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            ) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            startForeground(NOTIFICATION_ID, notification, types)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -766,6 +853,7 @@ class AgentForegroundService : Service() {
     override fun onDestroy() {
         unregisterGuardTriggers()
         _isRemoteRecordingActive.value = false
+        stopMicCapture()
         stopScreenStreaming()
         closePendingRelaySocket()
         _relayState.value = RelayConnectionState.DISABLED

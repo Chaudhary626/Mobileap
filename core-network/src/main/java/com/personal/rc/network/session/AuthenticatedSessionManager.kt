@@ -12,10 +12,13 @@ import com.personal.rc.protocol.frame.FrameConstants
 import com.personal.rc.protocol.frame.ProtocolFrame
 import com.personal.rc.protocol.frame.ProtocolFrameCodec
 import com.personal.rc.protocol.frame.ProtocolHeader
+import com.personal.rc.protocol.model.AudioControlMessage
+import com.personal.rc.protocol.model.AudioFrameMessage
 import com.personal.rc.protocol.model.AuthHandshakeInit
 import com.personal.rc.protocol.model.AuthHandshakeResponse
 import com.personal.rc.protocol.model.ControlGlobalAction
 import com.personal.rc.protocol.model.ControlKey
+import com.personal.rc.protocol.model.ControlModeMessage
 import com.personal.rc.protocol.model.ControlSwipe
 import com.personal.rc.protocol.model.ControlTap
 import com.personal.rc.protocol.model.ControlText
@@ -109,12 +112,22 @@ class AuthenticatedSessionManager(
     private val videoFrameChannel = Channel<ByteArray>(capacity = 5, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private var videoSenderJob: Job? = null
 
+    private val audioFrameChannel = Channel<ByteArray>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private var audioSenderJob: Job? = null
+
     private val _incomingVideoFrames = MutableSharedFlow<ByteArray>(
         replay = 0,
         extraBufferCapacity = 8,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
     val incomingVideoFrames: SharedFlow<ByteArray> = _incomingVideoFrames.asSharedFlow()
+
+    private val _incomingAudioFrames = MutableSharedFlow<AudioFrameMessage>(
+        replay = 0,
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val incomingAudioFrames: SharedFlow<AudioFrameMessage> = _incomingAudioFrames.asSharedFlow()
 
     private val _incomingMessages = MutableSharedFlow<Pair<ProtocolHeader, ProtocolMessage>>(
         replay = 0,
@@ -229,6 +242,7 @@ class AuthenticatedSessionManager(
             lastReceivedMessageTime = System.currentTimeMillis()
             _transportState.value = TransportState.ESTABLISHED
             startVideoSenderLoop()
+            startAudioSenderLoop()
 
             SecurityAuditLogger.log(
                 SecurityEvent(
@@ -344,6 +358,7 @@ class AuthenticatedSessionManager(
             lastReceivedMessageTime = System.currentTimeMillis()
             _transportState.value = TransportState.ESTABLISHED
             startVideoSenderLoop()
+            startAudioSenderLoop()
 
             SecurityAuditLogger.log(
                 SecurityEvent(
@@ -434,6 +449,31 @@ class AuthenticatedSessionManager(
         return videoFrameChannel.trySend(rawPayload).isSuccess
     }
 
+    fun trySendAudioFrame(rawPayload: ByteArray): Boolean {
+        if (!isEstablished) return false
+        return audioFrameChannel.trySend(rawPayload).isSuccess
+    }
+
+    private fun startAudioSenderLoop() {
+        audioSenderJob?.cancel()
+        audioSenderJob = videoSendScope.launch {
+            for (audioBytes in audioFrameChannel) {
+                if (!isEstablished) break
+                try {
+                    sendRawFrame(
+                        category = FrameConstants.CATEGORY_AUDIO,
+                        type = FrameConstants.TYPE_AUDIO_FRAME,
+                        streamId = 2,
+                        rawPayload = audioBytes
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed sending queued audio frame: ${e.message}")
+                    if (!isEstablished) break
+                }
+            }
+        }
+    }
+
     private fun startVideoSenderLoop() {
         videoSenderJob?.cancel()
         videoSenderJob = videoSendScope.launch {
@@ -461,6 +501,9 @@ class AuthenticatedSessionManager(
         if (header.category == FrameConstants.CATEGORY_SCREEN && header.type == FrameConstants.TYPE_SCREEN_FRAME) {
             return null
         }
+        if (header.category == FrameConstants.CATEGORY_AUDIO && header.type == FrameConstants.TYPE_AUDIO_FRAME) {
+            return null
+        }
 
         val jsonStr = String(payload, Charsets.UTF_8)
         return when (header.category) {
@@ -481,12 +524,17 @@ class AuthenticatedSessionManager(
                 FrameConstants.TYPE_CONTROL_KEY -> json.decodeFromString<ControlKey>(jsonStr)
                 FrameConstants.TYPE_CONTROL_TEXT -> json.decodeFromString<ControlText>(jsonStr)
                 FrameConstants.TYPE_CONTROL_GLOBAL_ACTION -> json.decodeFromString<ControlGlobalAction>(jsonStr)
+                FrameConstants.TYPE_CONTROL_MODE -> json.decodeFromString<ControlModeMessage>(jsonStr)
                 else -> null
             }
             FrameConstants.CATEGORY_SCREEN -> when (header.type) {
                 FrameConstants.TYPE_SCREEN_CONFIG -> json.decodeFromString<ScreenConfig>(jsonStr)
                 FrameConstants.TYPE_SCREEN_CONTROL -> json.decodeFromString<ScreenStreamControl>(jsonStr)
                 FrameConstants.TYPE_RECORDING_STATE -> json.decodeFromString<RecordingStateMessage>(jsonStr)
+                else -> null
+            }
+            FrameConstants.CATEGORY_AUDIO -> when (header.type) {
+                FrameConstants.TYPE_AUDIO_CONTROL -> json.decodeFromString<AudioControlMessage>(jsonStr)
                 else -> null
             }
             FrameConstants.CATEGORY_KILL -> when (header.type) {
@@ -516,6 +564,13 @@ class AuthenticatedSessionManager(
         if (header.category == FrameConstants.CATEGORY_SCREEN && header.type == FrameConstants.TYPE_SCREEN_FRAME) {
             onRawBinaryFrame?.invoke(header, payload)
             _incomingVideoFrames.tryEmit(payload)
+        } else if (header.category == FrameConstants.CATEGORY_AUDIO && header.type == FrameConstants.TYPE_AUDIO_FRAME) {
+            onRawBinaryFrame?.invoke(header, payload)
+            try {
+                _incomingAudioFrames.tryEmit(AudioFrameMessage.decodeFromBinary(payload))
+            } catch (e: Exception) {
+                Log.w(TAG, "Malformed AudioFrameMessage binary payload: ${e.message}")
+            }
         } else {
             try {
                 decodeMessage(header, payload)?.let { decoded ->
@@ -535,6 +590,9 @@ class AuthenticatedSessionManager(
     suspend fun readIncomingEvent(): IncomingSessionEvent {
         val (header, payload) = readMessage()
         if (header.category == FrameConstants.CATEGORY_SCREEN && header.type == FrameConstants.TYPE_SCREEN_FRAME) {
+            return IncomingSessionEvent.RawBinaryFrame(header, payload)
+        }
+        if (header.category == FrameConstants.CATEGORY_AUDIO && header.type == FrameConstants.TYPE_AUDIO_FRAME) {
             return IncomingSessionEvent.RawBinaryFrame(header, payload)
         }
         val decoded = try {
@@ -756,6 +814,9 @@ class AuthenticatedSessionManager(
         videoFrameChannel.close()
         videoSenderJob?.cancel()
         videoSenderJob = null
+        audioFrameChannel.close()
+        audioSenderJob?.cancel()
+        audioSenderJob = null
         videoSendScope.cancel()
 
         txCipherState?.destroy()

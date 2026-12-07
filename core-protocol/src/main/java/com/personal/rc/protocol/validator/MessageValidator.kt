@@ -1,6 +1,7 @@
 package com.personal.rc.protocol.validator
 
 import com.personal.rc.protocol.frame.FrameConstants
+import com.personal.rc.protocol.model.AudioControlMessage
 import com.personal.rc.protocol.model.AuthHandshakeInit
 import com.personal.rc.protocol.model.AuthHandshakeResponse
 import com.personal.rc.protocol.model.ControlGlobalAction
@@ -46,8 +47,9 @@ object MessageValidator {
                     FrameConstants.TYPE_CONTROL_SWIPE,
                     FrameConstants.TYPE_CONTROL_KEY,
                     FrameConstants.TYPE_CONTROL_TEXT,
-                    FrameConstants.TYPE_CONTROL_GLOBAL_ACTION -> {
-                        // Allowed control input types
+                    FrameConstants.TYPE_CONTROL_GLOBAL_ACTION,
+                    FrameConstants.TYPE_CONTROL_MODE -> {
+                        // Allowed control input & control lock types
                     }
                     else -> {
                         throw SecurityException("Unauthorized control message type: $type")
@@ -64,6 +66,17 @@ object MessageValidator {
                     }
                     else -> {
                         throw SecurityException("Unauthorized screen message type: $type")
+                    }
+                }
+            }
+            FrameConstants.CATEGORY_AUDIO -> {
+                when (type) {
+                    FrameConstants.TYPE_AUDIO_CONTROL,
+                    FrameConstants.TYPE_AUDIO_FRAME -> {
+                        // Allowed live audio control & PCM frame types
+                    }
+                    else -> {
+                        throw SecurityException("Unauthorized audio message type: $type")
                     }
                 }
             }
@@ -158,6 +171,12 @@ object MessageValidator {
             "ScreenStreamControl bitrateBps out of bounds: ${ctrl.bitrateBps}"
         }
         require(ctrl.scale in 0.1f..1.0f) { "ScreenStreamControl scale out of bounds: ${ctrl.scale}" }
+    }
+
+    fun validateAudioControl(ctrl: AudioControlMessage) {
+        require(ctrl.sampleRateHz in 8_000..48_000) {
+            "AudioControlMessage sampleRateHz out of bounds: ${ctrl.sampleRateHz}"
+        }
     }
 
     fun validateKillRequest(kill: KillRequest) {

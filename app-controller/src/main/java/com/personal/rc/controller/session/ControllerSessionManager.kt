@@ -4,6 +4,7 @@ import android.content.Context
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Application-scoped singleton owning the active ControllerSessionCoordinator so sessions
@@ -17,6 +18,12 @@ class ControllerSessionManager private constructor(context: Context) {
         context = context.applicationContext,
         scope = appScope
     )
+
+    val isControlEnabledFlow: StateFlow<Boolean> get() = coordinator.isControlEnabledFlow
+    val isAudioListeningFlow: StateFlow<Boolean> get() = coordinator.isAudioListeningFlow
+
+    fun setControlEnabled(enabled: Boolean) = coordinator.setControlEnabled(enabled)
+    fun setAudioListening(enabled: Boolean) = coordinator.setAudioListening(enabled)
 
     companion object {
         @Volatile
