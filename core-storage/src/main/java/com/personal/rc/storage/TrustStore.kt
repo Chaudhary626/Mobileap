@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.security.MessageDigest
+import java.security.SecureRandom
 
 /**
  * Hardware-backed secure storage for identity keys and pinned trusted peer credentials.
@@ -27,16 +28,37 @@ class TrustStore(
         private const val KEY_PEER_PUB = "pinned_ed25519_peer_pub"
         private const val KEY_PEER_NAME = "pinned_peer_name"
         private const val KEY_PAIRED_TIME = "paired_timestamp_ms"
+        private const val KEY_RELAY_HOST = "relay_host"
+        private const val KEY_RELAY_PORT = "relay_port"
+        private const val KEY_RELAY_TOKEN = "relay_token"
+        private const val KEY_RELAY_ENABLED = "relay_enabled"
+        const val DEFAULT_RELAY_PORT = 52443
 
         private val _isPairedFlow = MutableStateFlow(false)
         val isPairedFlow: StateFlow<Boolean> = _isPairedFlow.asStateFlow()
 
         private val _pinnedPeerNameFlow = MutableStateFlow<String?>(null)
         val pinnedPeerNameFlow: StateFlow<String?> = _pinnedPeerNameFlow.asStateFlow()
+
+        private val _relayHostFlow = MutableStateFlow("")
+        val relayHostFlow: StateFlow<String> = _relayHostFlow.asStateFlow()
+
+        private val _relayPortFlow = MutableStateFlow(DEFAULT_RELAY_PORT)
+        val relayPortFlow: StateFlow<Int> = _relayPortFlow.asStateFlow()
+
+        private val _relayTokenFlow = MutableStateFlow("")
+        val relayTokenFlow: StateFlow<String> = _relayTokenFlow.asStateFlow()
+
+        private val _relayEnabledFlow = MutableStateFlow(false)
+        val relayEnabledFlow: StateFlow<Boolean> = _relayEnabledFlow.asStateFlow()
     }
 
     val isPairedFlow: StateFlow<Boolean> get() = Companion.isPairedFlow
     val pinnedPeerNameFlow: StateFlow<String?> get() = Companion.pinnedPeerNameFlow
+    val relayHostFlow: StateFlow<String> get() = Companion.relayHostFlow
+    val relayPortFlow: StateFlow<Int> get() = Companion.relayPortFlow
+    val relayTokenFlow: StateFlow<String> get() = Companion.relayTokenFlow
+    val relayEnabledFlow: StateFlow<Boolean> get() = Companion.relayEnabledFlow
 
     private val sharedPreferences: SharedPreferences by lazy {
         val masterKey = MasterKey.Builder(context, AndroidKeyStoreManager.MASTER_KEY_ALIAS)
@@ -61,6 +83,10 @@ class TrustStore(
         try {
             _isPairedFlow.value = isPaired()
             _pinnedPeerNameFlow.value = getPinnedPeerName()
+            _relayHostFlow.value = getRelayHost()
+            _relayPortFlow.value = getRelayPort()
+            _relayTokenFlow.value = getRelayToken()
+            _relayEnabledFlow.value = isRelayEnabled()
         } catch (_: Exception) {}
     }
 
@@ -131,6 +157,82 @@ class TrustStore(
     }
 
     @Synchronized
+    fun getRelayHost(): String {
+        return sharedPreferences.getString(KEY_RELAY_HOST, "") ?: ""
+    }
+
+    @Synchronized
+    fun getRelayPort(): Int {
+        return sharedPreferences.getInt(KEY_RELAY_PORT, DEFAULT_RELAY_PORT)
+    }
+
+    @Synchronized
+    fun getRelayToken(): String {
+        return sharedPreferences.getString(KEY_RELAY_TOKEN, "") ?: ""
+    }
+
+    @Synchronized
+    fun getOrCreateRelayToken(): String {
+        val existing = getRelayToken()
+        if (existing.isNotBlank()) {
+            return existing
+        }
+        return generateNewRelayToken()
+    }
+
+    @Synchronized
+    fun generateNewRelayToken(): String {
+        val bytes = ByteArray(16)
+        SecureRandom().nextBytes(bytes)
+        val hex = bytes.joinToString("") { "%02x".format(it) }
+        sharedPreferences.edit()
+            .putString(KEY_RELAY_TOKEN, hex)
+            .apply()
+        _relayTokenFlow.value = hex
+        return hex
+    }
+
+    @Synchronized
+    fun isRelayEnabled(): Boolean {
+        return sharedPreferences.getBoolean(KEY_RELAY_ENABLED, false)
+    }
+
+    @Synchronized
+    fun saveRelayConfig(
+        host: String,
+        port: Int = DEFAULT_RELAY_PORT,
+        token: String,
+        enabled: Boolean? = null
+    ) {
+        val cleanHost = host.trim()
+        val cleanPort = port.coerceIn(1, 65535)
+        val cleanToken = token.trim().lowercase()
+        val editor = sharedPreferences.edit()
+            .putString(KEY_RELAY_HOST, cleanHost)
+            .putInt(KEY_RELAY_PORT, cleanPort)
+            .putString(KEY_RELAY_TOKEN, cleanToken)
+        if (enabled != null) {
+            editor.putBoolean(KEY_RELAY_ENABLED, enabled)
+        }
+        editor.apply()
+
+        _relayHostFlow.value = cleanHost
+        _relayPortFlow.value = cleanPort
+        _relayTokenFlow.value = cleanToken
+        if (enabled != null) {
+            _relayEnabledFlow.value = enabled
+        }
+    }
+
+    @Synchronized
+    fun setRelayEnabled(enabled: Boolean) {
+        sharedPreferences.edit()
+            .putBoolean(KEY_RELAY_ENABLED, enabled)
+            .apply()
+        _relayEnabledFlow.value = enabled
+    }
+
+    @Synchronized
     fun unpair() {
         sharedPreferences.edit()
             .remove(KEY_PEER_PUB)
@@ -150,5 +252,9 @@ class TrustStore(
         keyStoreManager.wipeAllAppKeys()
         _isPairedFlow.value = false
         _pinnedPeerNameFlow.value = null
+        _relayHostFlow.value = ""
+        _relayPortFlow.value = DEFAULT_RELAY_PORT
+        _relayTokenFlow.value = ""
+        _relayEnabledFlow.value = false
     }
 }

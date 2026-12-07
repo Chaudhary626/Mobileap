@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -31,10 +32,13 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +57,7 @@ import androidx.core.content.ContextCompat
 import com.personal.rc.agent.input.RemoteAccessibilityService
 import com.personal.rc.agent.service.AgentForegroundService
 import com.personal.rc.agent.service.AgentServiceState
+import com.personal.rc.agent.service.RelayConnectionState
 import com.personal.rc.storage.TrustStore
 
 class AgentActivity : ComponentActivity() {
@@ -66,6 +71,7 @@ class AgentActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         trustStore = TrustStore(applicationContext)
+        trustStore.getOrCreateRelayToken()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -149,6 +155,20 @@ fun AgentScreen(
     val pinnedPeerName by trustStore.pinnedPeerNameFlow.collectAsState()
     val isAccessibilityEnabled by RemoteAccessibilityService.isServiceEnabledFlow.collectAsState()
     val isScreenCaptureGranted by AgentForegroundService.isScreenCaptureGranted.collectAsState()
+    val relayState by AgentForegroundService.relayState.collectAsState()
+    val relayErrorMessage by AgentForegroundService.relayErrorMessage.collectAsState()
+    val savedRelayHost by trustStore.relayHostFlow.collectAsState()
+    val savedRelayPort by trustStore.relayPortFlow.collectAsState()
+    val savedRelayToken by trustStore.relayTokenFlow.collectAsState()
+    val relayEnabled by trustStore.relayEnabledFlow.collectAsState()
+
+    var hostInput by remember { mutableStateOf(savedRelayHost) }
+    var portInput by remember { mutableStateOf(savedRelayPort.toString()) }
+    var tokenInput by remember { mutableStateOf(savedRelayToken) }
+
+    LaunchedEffect(savedRelayHost) { hostInput = savedRelayHost }
+    LaunchedEffect(savedRelayPort) { portInput = savedRelayPort.toString() }
+    LaunchedEffect(savedRelayToken) { tokenInput = savedRelayToken }
 
     val mediaProjectionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -318,6 +338,121 @@ fun AgentScreen(
                                 "Grant Screen Capture Permission"
                             }
                         )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = when (relayState) {
+                        RelayConnectionState.BRIDGED -> Color(0xFFE8F5E9)
+                        RelayConnectionState.WAITING_FOR_CONTROLLER -> Color(0xFFE3F2FD)
+                        RelayConnectionState.CONNECTING -> Color(0xFFFFF9C4)
+                        RelayConnectionState.ERROR -> Color(0xFFFFEBEE)
+                        RelayConnectionState.DISABLED -> Color(0xFFF5F5F5)
+                    }
+                )
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Relay Server (Internet Mode)",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 16.sp
+                            )
+                            Text(
+                                text = "Status: ${relayState.name}",
+                                fontSize = 13.sp,
+                                color = Color.DarkGray
+                            )
+                        }
+                        Switch(
+                            checked = relayEnabled,
+                            onCheckedChange = { checked ->
+                                trustStore.saveRelayConfig(
+                                    host = hostInput,
+                                    port = portInput.toIntOrNull() ?: TrustStore.DEFAULT_RELAY_PORT,
+                                    token = tokenInput,
+                                    enabled = checked
+                                )
+                            }
+                        )
+                    }
+
+                    if (relayErrorMessage != null) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = relayErrorMessage ?: "",
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = hostInput,
+                            onValueChange = { hostInput = it },
+                            label = { Text("Relay Host") },
+                            placeholder = { Text("api.streamhive.fun") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = portInput,
+                            onValueChange = { portInput = it },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            modifier = Modifier.width(96.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedTextField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it },
+                        label = { Text("Room Token (32-hex)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { trustStore.generateNewRelayToken() },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Regenerate")
+                        }
+                        Button(
+                            onClick = {
+                                trustStore.saveRelayConfig(
+                                    host = hostInput,
+                                    port = portInput.toIntOrNull() ?: TrustStore.DEFAULT_RELAY_PORT,
+                                    token = tokenInput
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Save")
+                        }
                     }
                 }
             }

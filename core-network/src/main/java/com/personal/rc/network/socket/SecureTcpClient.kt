@@ -15,12 +15,17 @@ class SecureTcpClient {
         private const val SO_TIMEOUT_MS = 30_000
     }
 
-    suspend fun connect(host: String, port: Int): Socket = withContext(Dispatchers.IO) {
+    suspend fun connect(
+        host: String,
+        port: Int,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        soTimeoutMs: Int = SO_TIMEOUT_MS
+    ): Socket = withContext(Dispatchers.IO) {
         val socket = Socket()
         socket.tcpNoDelay = true
         socket.keepAlive = true
-        socket.soTimeout = SO_TIMEOUT_MS
-        socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+        socket.soTimeout = soTimeoutMs
+        socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
         socket
     }
 }

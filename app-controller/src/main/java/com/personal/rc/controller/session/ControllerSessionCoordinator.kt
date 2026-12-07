@@ -7,6 +7,7 @@ import com.personal.rc.network.discovery.DiscoveredAgent
 import com.personal.rc.network.discovery.NsdDiscovery
 import com.personal.rc.network.session.AuthenticatedSessionManager
 import com.personal.rc.network.session.ControllerPairingCoordinator
+import com.personal.rc.network.socket.RelayClientConnector
 import com.personal.rc.network.socket.SecureTcpClient
 import com.personal.rc.network.socket.SecureTcpServer
 import com.personal.rc.protocol.frame.FrameConstants
@@ -38,6 +39,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetAddress
+import java.net.Socket
 
 enum class ControllerState {
     DISCONNECTED,
@@ -54,6 +56,7 @@ class ControllerSessionCoordinator(
     val trustStore = TrustStore(context)
     private val nsdDiscovery = NsdDiscovery(context)
     private val tcpClient = SecureTcpClient()
+    private val relayConnector = RelayClientConnector(tcpClient)
     private val pairingCoordinator = ControllerPairingCoordinator(trustStore)
 
     private val _controllerState = MutableStateFlow(ControllerState.DISCONNECTED)
@@ -182,6 +185,89 @@ class ControllerSessionCoordinator(
         }
     }
 
+    fun startRelayPairing(
+        host: String,
+        port: Int = RelayClientConnector.DEFAULT_RELAY_PORT,
+        token: String,
+        onSasPrompt: (String) -> Unit = {}
+    ) {
+        val cleanHost = host.trim()
+        val cleanToken = token.trim().lowercase()
+        if (cleanHost.isEmpty()) {
+            _connectionError.value = "Please enter a relay host"
+            return
+        }
+        if (!RelayClientConnector.isValidToken(cleanToken)) {
+            _connectionError.value = "Relay token must be 32 hex characters"
+            return
+        }
+
+        trustStore.saveRelayConfig(host = cleanHost, port = port, token = cleanToken)
+        _connectionError.value = null
+        _controllerState.value = ControllerState.PAIRING_ACTIVE
+
+        scope.launch {
+            var socket: Socket? = null
+            try {
+                android.util.Log.i("ControllerCoordinator", "Starting relay pairing via $cleanHost:$port...")
+                socket = relayConnector.connectAsController(cleanHost, port, cleanToken)
+                val success = pairingCoordinator.executePairing(socket) { sasCode ->
+                    _activeSasCode.value = sasCode
+                    onSasPrompt(sasCode)
+                    kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+                        sasConfirmationCallback = { accepted ->
+                            cont.resume(accepted, null)
+                        }
+                    }
+                }
+
+                if (success) {
+                    android.util.Log.i("ControllerCoordinator", "Relay pairing succeeded! Pinned Agent identity.")
+                    _controllerState.value = ControllerState.AGENT_FOUND
+                } else {
+                    android.util.Log.w("ControllerCoordinator", "Relay pairing failed or rejected.")
+                    _connectionError.value = "Relay pairing failed or rejected"
+                    _controllerState.value = ControllerState.DISCONNECTED
+                }
+            } catch (e: Exception) {
+                android.util.Log.e("ControllerCoordinator", "Relay pairing exception: ${e.message}", e)
+                _connectionError.value = "Relay pairing failed: ${e.message}"
+                _controllerState.value = ControllerState.DISCONNECTED
+            } finally {
+                try {
+                    socket?.close()
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun connectViaRelay(
+        host: String,
+        port: Int = RelayClientConnector.DEFAULT_RELAY_PORT,
+        token: String
+    ) {
+        val cleanHost = host.trim()
+        val cleanToken = token.trim().lowercase()
+        if (cleanHost.isEmpty()) {
+            _connectionError.value = "Please enter a relay host"
+            return
+        }
+        if (!RelayClientConnector.isValidToken(cleanToken)) {
+            _connectionError.value = "Relay token must be 32 hex characters"
+            return
+        }
+
+        trustStore.saveRelayConfig(host = cleanHost, port = port, token = cleanToken)
+        if (!trustStore.isPaired()) {
+            startRelayPairing(cleanHost, port, cleanToken)
+            return
+        }
+
+        launchSession("Relay ($cleanHost:$port)") {
+            relayConnector.connectAsController(cleanHost, port, cleanToken)
+        }
+    }
+
     fun connectSession() {
         val agent = _discoveredAgent.value ?: return
         if (!trustStore.isPaired()) {
@@ -189,6 +275,16 @@ class ControllerSessionCoordinator(
             return
         }
 
+        val host = agent.host.hostAddress ?: "127.0.0.1"
+        launchSession("LAN ($host:${agent.port})") {
+            tcpClient.connect(host, agent.port)
+        }
+    }
+
+    private fun launchSession(
+        connectionLabel: String,
+        socketProvider: suspend () -> Socket
+    ) {
         _connectionError.value = null
         _screenConfigFlow.value = null
 
@@ -200,8 +296,8 @@ class ControllerSessionCoordinator(
             var videoForwardJob: Job? = null
 
             try {
-                android.util.Log.i("ControllerCoordinator", "Connecting TCP socket to Agent at ${agent.host.hostAddress}:${agent.port}...")
-                val socket = tcpClient.connect(agent.host.hostAddress ?: "127.0.0.1", agent.port)
+                android.util.Log.i("ControllerCoordinator", "Connecting session via $connectionLabel...")
+                val socket = socketProvider()
                 val activeSessionMgr = AuthenticatedSessionManager(socket, trustStore)
                 session = activeSessionMgr
 
@@ -216,7 +312,7 @@ class ControllerSessionCoordinator(
 
                 activeSession = activeSessionMgr
                 _controllerState.value = ControllerState.SESSION_CONNECTED
-                android.util.Log.i("ControllerCoordinator", "Session ESTABLISHED. Starting heartbeat, video, and reader loops.")
+                android.util.Log.i("ControllerCoordinator", "Session ESTABLISHED ($connectionLabel). Starting heartbeat, video, and reader loops.")
 
                 // Forward incoming raw video frames
                 videoForwardJob = launch {
@@ -311,6 +407,9 @@ class ControllerSessionCoordinator(
                 }
             } catch (e: Exception) {
                 android.util.Log.i("ControllerCoordinator", "Session loop ended: ${e.message}")
+                if (activeSession == null) {
+                    _connectionError.value = e.message ?: "Connection failed"
+                }
             } finally {
                 videoForwardJob?.cancel()
                 heartbeatJob?.cancel()

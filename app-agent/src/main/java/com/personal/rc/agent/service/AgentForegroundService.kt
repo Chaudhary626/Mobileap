@@ -17,6 +17,7 @@ import com.personal.rc.agent.screen.ScreenStreamEncoder
 import com.personal.rc.network.discovery.NsdAdvertiser
 import com.personal.rc.network.session.AgentPairingCoordinator
 import com.personal.rc.network.session.AuthenticatedSessionManager
+import com.personal.rc.network.socket.RelayClientConnector
 import com.personal.rc.network.socket.SecureTcpServer
 import com.personal.rc.protocol.frame.FrameConstants
 import com.personal.rc.protocol.model.ControlGlobalAction
@@ -31,20 +32,33 @@ import com.personal.rc.storage.audit.SecurityAuditLogger
 import com.personal.rc.storage.audit.SecurityEvent
 import com.personal.rc.storage.audit.SecurityEventType
 import com.personal.rc.storage.audit.SecuritySeverity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.net.Socket
 
 enum class AgentServiceState {
     STOPPED,
     READY_PAIRED,
     PAIRING_MODE,
     SESSION_ACTIVE
+}
+
+enum class RelayConnectionState {
+    DISABLED,
+    CONNECTING,
+    WAITING_FOR_CONTROLLER,
+    BRIDGED,
+    ERROR
 }
 
 class AgentForegroundService : Service() {
@@ -69,6 +83,12 @@ class AgentForegroundService : Service() {
 
         private val _isScreenCaptureGranted = MutableStateFlow(false)
         val isScreenCaptureGranted = _isScreenCaptureGranted.asStateFlow()
+
+        private val _relayState = MutableStateFlow(RelayConnectionState.DISABLED)
+        val relayState = _relayState.asStateFlow()
+
+        private val _relayErrorMessage = MutableStateFlow<String?>(null)
+        val relayErrorMessage = _relayErrorMessage.asStateFlow()
 
         fun setMediaProjectionPermission(resultCode: Int, data: Intent) {
             mediaProjectionResultCode = resultCode
@@ -95,6 +115,10 @@ class AgentForegroundService : Service() {
     private lateinit var tcpServer: SecureTcpServer
     private lateinit var nsdAdvertiser: NsdAdvertiser
     private lateinit var pairingCoordinator: AgentPairingCoordinator
+    private val relayConnector = RelayClientConnector()
+
+    @Volatile
+    private var pendingRelaySocket: Socket? = null
 
     @Volatile
     private var activeMediaProjection: MediaProjection? = null
@@ -130,137 +154,235 @@ class AgentForegroundService : Service() {
         // Start NSD advertisement
         nsdAdvertiser.startAdvertising(SecureTcpServer.DEFAULT_PORT)
 
-        // Start TCP Server
+        // Start LAN TCP Server
         tcpServer.start { clientSocket ->
-            if (!trustStore.isPaired()) {
-                // Execute pairing flow
-                android.util.Log.i("AgentService", "Client connected in pairing mode. Executing pairing...")
-                _serviceState.value = AgentServiceState.PAIRING_MODE
-                pairingCoordinator.executePairing(clientSocket) { sasCode ->
-                    _activeSasCode.value = sasCode
-                    kotlinx.coroutines.suspendCancellableCoroutine { cont ->
-                        sasConfirmationCallback = { accepted ->
-                            cont.resume(accepted, null)
+            handleClientSocket(clientSocket)
+        }
+
+        // Start Internet Relay supervisor
+        startRelayLoop()
+    }
+
+    private data class RelaySettingsSnapshot(
+        val enabled: Boolean,
+        val host: String,
+        val port: Int,
+        val token: String
+    )
+
+    private fun startRelayLoop() {
+        serviceScope.launch {
+            combine(
+                trustStore.relayEnabledFlow,
+                trustStore.relayHostFlow,
+                trustStore.relayPortFlow,
+                trustStore.relayTokenFlow
+            ) { enabled, host, port, token ->
+                RelaySettingsSnapshot(enabled, host, port, token)
+            }.collectLatest { settings ->
+                closePendingRelaySocket()
+
+                if (!settings.enabled) {
+                    _relayState.value = RelayConnectionState.DISABLED
+                    _relayErrorMessage.value = null
+                    return@collectLatest
+                }
+
+                if (settings.host.isBlank() || !RelayClientConnector.isValidToken(settings.token)) {
+                    _relayState.value = RelayConnectionState.ERROR
+                    _relayErrorMessage.value = "Invalid relay host or 32-hex room token"
+                    return@collectLatest
+                }
+
+                var backoffMs = 2_000L
+                while (isActive) {
+                    if (_serviceState.value == AgentServiceState.SESSION_ACTIVE) {
+                        delay(1_000L)
+                        continue
+                    }
+
+                    _relayState.value = RelayConnectionState.CONNECTING
+                    _relayErrorMessage.value = null
+
+                    try {
+                        val bridgedSocket = relayConnector.connectAsAgentAndWaitForBridge(
+                            host = settings.host,
+                            port = settings.port,
+                            token = settings.token
+                        ) { sock ->
+                            pendingRelaySocket = sock
+                            _relayState.value = RelayConnectionState.WAITING_FOR_CONTROLLER
                         }
+
+                        pendingRelaySocket = null
+                        _relayState.value = RelayConnectionState.BRIDGED
+                        backoffMs = 2_000L
+
+                        try {
+                            handleClientSocket(bridgedSocket)
+                        } finally {
+                            try {
+                                bridgedSocket.close()
+                            } catch (_: Exception) {}
+                        }
+                        delay(500L)
+                    } catch (e: CancellationException) {
+                        closePendingRelaySocket()
+                        throw e
+                    } catch (e: Exception) {
+                        closePendingRelaySocket()
+                        _relayState.value = RelayConnectionState.ERROR
+                        _relayErrorMessage.value = e.message ?: "Relay connection failed"
+                        android.util.Log.w("AgentService", "Relay loop error (retry in ${backoffMs}ms): ${e.message}")
+                        delay(backoffMs)
+                        backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
                     }
                 }
-                if (trustStore.isPaired()) {
-                    android.util.Log.i("AgentService", "Pairing completed successfully. State -> READY_PAIRED")
-                    _serviceState.value = AgentServiceState.READY_PAIRED
-                } else {
-                    android.util.Log.i("AgentService", "Pairing failed or rejected. State -> PAIRING_MODE")
-                    _serviceState.value = AgentServiceState.PAIRING_MODE
+            }
+        }
+    }
+
+    private fun closePendingRelaySocket() {
+        val sock = pendingRelaySocket
+        pendingRelaySocket = null
+        if (sock != null) {
+            try {
+                sock.close()
+            } catch (_: Exception) {}
+        }
+    }
+
+    private suspend fun handleClientSocket(clientSocket: Socket) {
+        if (!trustStore.isPaired()) {
+            // Execute pairing flow
+            android.util.Log.i("AgentService", "Client connected in pairing mode. Executing pairing...")
+            _serviceState.value = AgentServiceState.PAIRING_MODE
+            pairingCoordinator.executePairing(clientSocket) { sasCode ->
+                _activeSasCode.value = sasCode
+                kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+                    sasConfirmationCallback = { accepted ->
+                        cont.resume(accepted, null)
+                    }
                 }
+            }
+            if (trustStore.isPaired()) {
+                android.util.Log.i("AgentService", "Pairing completed successfully. State -> READY_PAIRED")
+                _serviceState.value = AgentServiceState.READY_PAIRED
             } else {
-                // Enforce strict 1-to-1 active session limit
-                if (_serviceState.value == AgentServiceState.SESSION_ACTIVE) {
-                    android.util.Log.w("AgentService", "Rejecting incoming connection: another session is already active.")
-                    try { clientSocket.close() } catch (_: Exception) {}
-                    return@start
-                }
+                android.util.Log.i("AgentService", "Pairing failed or rejected. State -> PAIRING_MODE")
+                _serviceState.value = AgentServiceState.PAIRING_MODE
+            }
+        } else {
+            // Enforce strict 1-to-1 active session limit
+            if (_serviceState.value == AgentServiceState.SESSION_ACTIVE) {
+                android.util.Log.w("AgentService", "Rejecting incoming connection: another session is already active.")
+                try { clientSocket.close() } catch (_: Exception) {}
+                return
+            }
 
-                // Execute secure session flow
-                android.util.Log.i("AgentService", "Paired client connected. Initiating handshake response...")
-                val session = AuthenticatedSessionManager(clientSocket, trustStore)
-                var watchdogJob: kotlinx.coroutines.Job? = null
-                try {
-                    val authSuccess = session.respondAgentSession()
-                    if (authSuccess) {
-                        _serviceState.value = AgentServiceState.SESSION_ACTIVE
-                        android.util.Log.i("AgentService", "Mutual authentication succeeded. Session ESTABLISHED. State -> SESSION_ACTIVE")
+            // Execute secure session flow
+            android.util.Log.i("AgentService", "Paired client connected. Initiating handshake response...")
+            val session = AuthenticatedSessionManager(clientSocket, trustStore)
+            var watchdogJob: kotlinx.coroutines.Job? = null
+            try {
+                val authSuccess = session.respondAgentSession()
+                if (authSuccess) {
+                    _serviceState.value = AgentServiceState.SESSION_ACTIVE
+                    android.util.Log.i("AgentService", "Mutual authentication succeeded. Session ESTABLISHED. State -> SESSION_ACTIVE")
 
-                        // Launch Heartbeat / Liveness watchdog
-                        watchdogJob = serviceScope.launch {
-                            while (isActive && session.isEstablished) {
-                                kotlinx.coroutines.delay(AuthenticatedSessionManager.HEARTBEAT_INTERVAL_MS)
-                                if (!isActive || !session.isEstablished) break
-                                if (session.isLivenessExpired(AuthenticatedSessionManager.HEARTBEAT_TIMEOUT_MS)) {
-                                    android.util.Log.w("AgentService", "Session liveness expired! No heartbeat for > ${AuthenticatedSessionManager.HEARTBEAT_TIMEOUT_MS}ms. Closing session.")
-                                    session.close("Heartbeat timeout")
-                                    break
-                                }
+                    // Launch Heartbeat / Liveness watchdog
+                    watchdogJob = serviceScope.launch {
+                        while (isActive && session.isEstablished) {
+                            kotlinx.coroutines.delay(AuthenticatedSessionManager.HEARTBEAT_INTERVAL_MS)
+                            if (!isActive || !session.isEstablished) break
+                            if (session.isLivenessExpired(AuthenticatedSessionManager.HEARTBEAT_TIMEOUT_MS)) {
+                                android.util.Log.w("AgentService", "Session liveness expired! No heartbeat for > ${AuthenticatedSessionManager.HEARTBEAT_TIMEOUT_MS}ms. Closing session.")
+                                session.close("Heartbeat timeout")
+                                break
                             }
                         }
+                    }
 
-                        while (session.isEstablished) {
-                            val (header, payload) = session.readMessage()
-                            when (header.category) {
-                                FrameConstants.CATEGORY_HEARTBEAT -> {
-                                    if (header.type == FrameConstants.TYPE_HEARTBEAT_PING) {
-                                        val jsonStr = String(payload, Charsets.UTF_8)
-                                        val ping = json.decodeFromString<com.personal.rc.protocol.model.HeartbeatPing>(jsonStr)
-                                        com.personal.rc.protocol.validator.MessageValidator.validateHeartbeatPing(ping)
-                                        android.util.Log.d("AgentService", "Received Heartbeat Ping (timestamp=${ping.timestampMs}), sending Pong...")
-                                        session.sendHeartbeatPong(ping.timestampMs)
-                                    }
+                    while (session.isEstablished) {
+                        val (header, payload) = session.readMessage()
+                        when (header.category) {
+                            FrameConstants.CATEGORY_HEARTBEAT -> {
+                                if (header.type == FrameConstants.TYPE_HEARTBEAT_PING) {
+                                    val jsonStr = String(payload, Charsets.UTF_8)
+                                    val ping = json.decodeFromString<com.personal.rc.protocol.model.HeartbeatPing>(jsonStr)
+                                    com.personal.rc.protocol.validator.MessageValidator.validateHeartbeatPing(ping)
+                                    android.util.Log.d("AgentService", "Received Heartbeat Ping (timestamp=${ping.timestampMs}), sending Pong...")
+                                    session.sendHeartbeatPong(ping.timestampMs)
                                 }
-                                FrameConstants.CATEGORY_AUTH -> {
-                                    if (header.type == FrameConstants.TYPE_REKEY_REQUEST) {
-                                        val jsonStr = String(payload, Charsets.UTF_8)
-                                        val rekeyReq = json.decodeFromString<com.personal.rc.protocol.model.RekeyRequest>(jsonStr)
-                                        android.util.Log.i("AgentService", "Received RekeyRequest from Controller. Handling rekey...")
-                                        session.handleRekeyRequest(rekeyReq)
-                                    }
+                            }
+                            FrameConstants.CATEGORY_AUTH -> {
+                                if (header.type == FrameConstants.TYPE_REKEY_REQUEST) {
+                                    val jsonStr = String(payload, Charsets.UTF_8)
+                                    val rekeyReq = json.decodeFromString<com.personal.rc.protocol.model.RekeyRequest>(jsonStr)
+                                    android.util.Log.i("AgentService", "Received RekeyRequest from Controller. Handling rekey...")
+                                    session.handleRekeyRequest(rekeyReq)
                                 }
-                                FrameConstants.CATEGORY_KILL -> {
-                                    if (header.type == FrameConstants.TYPE_KILL_REQUEST) {
-                                        val jsonStr = String(payload, Charsets.UTF_8)
-                                        val killReq = json.decodeFromString<com.personal.rc.protocol.model.KillRequest>(jsonStr)
-                                        com.personal.rc.protocol.validator.MessageValidator.validateKillRequest(killReq)
+                            }
+                            FrameConstants.CATEGORY_KILL -> {
+                                if (header.type == FrameConstants.TYPE_KILL_REQUEST) {
+                                    val jsonStr = String(payload, Charsets.UTF_8)
+                                    val killReq = json.decodeFromString<com.personal.rc.protocol.model.KillRequest>(jsonStr)
+                                    com.personal.rc.protocol.validator.MessageValidator.validateKillRequest(killReq)
 
-                                        val pinnedPeerKey = trustStore.getPinnedPeerPublicKey()
-                                        if (pinnedPeerKey != null) {
-                                            val killPayloadBytes = "KILL_REQUEST:${killReq.sessionNonce}:${killReq.timestampMs}:${killReq.tier}".toByteArray(Charsets.UTF_8)
-                                            val sigBytes = android.util.Base64.decode(killReq.controllerSignature, android.util.Base64.NO_WRAP)
-                                            val isSigValid = com.personal.rc.crypto.ec.Ed25519Signer.verify(pinnedPeerKey, killPayloadBytes, sigBytes)
-                                            if (isSigValid) {
-                                                android.util.Log.w("AgentService", "EMERGENCY KILL SWITCH ACTIVATED! Wiping all trust store keys.")
-                                                stopScreenStreaming()
-                                                try { activeMediaProjection?.stop() } catch (_: Exception) {}
-                                                activeMediaProjection = null
-                                                clearMediaProjectionPermission()
-                                                trustStore.wipeAll()
-                                                session.close("Emergency Kill Switch Activated")
-                                                _serviceState.value = AgentServiceState.PAIRING_MODE
-                                                break
-                                            } else {
-                                                android.util.Log.e("AgentService", "Invalid KillRequest signature! Command rejected.")
-                                            }
+                                    val pinnedPeerKey = trustStore.getPinnedPeerPublicKey()
+                                    if (pinnedPeerKey != null) {
+                                        val killPayloadBytes = "KILL_REQUEST:${killReq.sessionNonce}:${killReq.timestampMs}:${killReq.tier}".toByteArray(Charsets.UTF_8)
+                                        val sigBytes = android.util.Base64.decode(killReq.controllerSignature, android.util.Base64.NO_WRAP)
+                                        val isSigValid = com.personal.rc.crypto.ec.Ed25519Signer.verify(pinnedPeerKey, killPayloadBytes, sigBytes)
+                                        if (isSigValid) {
+                                            android.util.Log.w("AgentService", "EMERGENCY KILL SWITCH ACTIVATED! Wiping all trust store keys.")
+                                            stopScreenStreaming()
+                                            try { activeMediaProjection?.stop() } catch (_: Exception) {}
+                                            activeMediaProjection = null
+                                            clearMediaProjectionPermission()
+                                            closePendingRelaySocket()
+                                            _relayState.value = RelayConnectionState.DISABLED
+                                            trustStore.wipeAll()
+                                            session.close("Emergency Kill Switch Activated")
+                                            _serviceState.value = AgentServiceState.PAIRING_MODE
+                                            break
+                                        } else {
+                                            android.util.Log.e("AgentService", "Invalid KillRequest signature! Command rejected.")
                                         }
                                     }
                                 }
-                                FrameConstants.CATEGORY_CONTROL -> {
-                                    handleControlFrame(header.type, payload)
-                                }
-                                FrameConstants.CATEGORY_SCREEN -> {
-                                    if (header.type == FrameConstants.TYPE_SCREEN_CONTROL) {
-                                        handleScreenControl(session, payload)
-                                    }
-                                }
-                                FrameConstants.CATEGORY_CLOSE -> {
-                                    android.util.Log.i("AgentService", "Received SessionClose message from Controller. Closing session.")
-                                    session.close("Received SessionClose")
-                                    break
-                                }
-                                else -> {
-                                    android.util.Log.w("AgentService", "Unhandled message category: ${header.category}, type: ${header.type}")
+                            }
+                            FrameConstants.CATEGORY_CONTROL -> {
+                                handleControlFrame(header.type, payload)
+                            }
+                            FrameConstants.CATEGORY_SCREEN -> {
+                                if (header.type == FrameConstants.TYPE_SCREEN_CONTROL) {
+                                    handleScreenControl(session, payload)
                                 }
                             }
+                            FrameConstants.CATEGORY_CLOSE -> {
+                                android.util.Log.i("AgentService", "Received SessionClose message from Controller. Closing session.")
+                                session.close("Received SessionClose")
+                                break
+                            }
+                            else -> {
+                                android.util.Log.w("AgentService", "Unhandled message category: ${header.category}, type: ${header.type}")
+                            }
                         }
-                    } else {
-                        android.util.Log.w("AgentService", "Handshake response failed or rejected.")
                     }
-                } catch (e: Exception) {
-                    android.util.Log.i("AgentService", "Session loop ended: ${e.message}")
-                    session.close("Session exception: ${e.message}")
-                } finally {
-                    stopScreenStreaming()
-                    watchdogJob?.cancel()
-                    session.close("Session loop ended")
-                    val nextState = if (trustStore.isPaired()) AgentServiceState.READY_PAIRED else AgentServiceState.PAIRING_MODE
-                    _serviceState.value = nextState
-                    android.util.Log.i("AgentService", "Agent session teardown complete. State -> $nextState")
+                } else {
+                    android.util.Log.w("AgentService", "Handshake response failed or rejected.")
                 }
+            } catch (e: Exception) {
+                android.util.Log.i("AgentService", "Session loop ended: ${e.message}")
+                session.close("Session exception: ${e.message}")
+            } finally {
+                stopScreenStreaming()
+                watchdogJob?.cancel()
+                session.close("Session loop ended")
+                val nextState = if (trustStore.isPaired()) AgentServiceState.READY_PAIRED else AgentServiceState.PAIRING_MODE
+                _serviceState.value = nextState
+                android.util.Log.i("AgentService", "Agent session teardown complete. State -> $nextState")
             }
         }
     }
@@ -438,6 +560,8 @@ class AgentForegroundService : Service() {
 
     override fun onDestroy() {
         stopScreenStreaming()
+        closePendingRelaySocket()
+        _relayState.value = RelayConnectionState.DISABLED
         try { activeMediaProjection?.stop() } catch (_: Exception) {}
         activeMediaProjection = null
         nsdAdvertiser.stopAdvertising()

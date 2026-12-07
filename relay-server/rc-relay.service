@@ -1,0 +1,18 @@
+[Unit]
+Description=PrivateRemoteControl TCP Relay Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/rc-relay
+ExecStart=/usr/bin/python3 /opt/rc-relay/relay.py
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+Environment=PYTHONUNBUFFERED=1
+Environment=RELAY_HOST=0.0.0.0
+Environment=RELAY_PORT=52443
+
+[Install]
+WantedBy=multi-user.target

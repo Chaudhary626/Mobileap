@@ -26,6 +26,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +43,7 @@ import androidx.compose.ui.unit.sp
 import com.personal.rc.controller.session.ControllerSessionCoordinator
 import com.personal.rc.controller.session.ControllerState
 import com.personal.rc.controller.viewmodel.ControllerViewModel
+import com.personal.rc.storage.TrustStore
 
 class ControllerActivity : ComponentActivity() {
 
@@ -81,9 +83,19 @@ fun ControllerDashboardScreen(sessionCoordinator: ControllerSessionCoordinator) 
     val isPaired by sessionCoordinator.trustStore.isPairedFlow.collectAsState()
     val pinnedPeerName by sessionCoordinator.trustStore.pinnedPeerNameFlow.collectAsState()
     val connectionError by sessionCoordinator.connectionError.collectAsState()
+    val savedRelayHost by sessionCoordinator.trustStore.relayHostFlow.collectAsState()
+    val savedRelayPort by sessionCoordinator.trustStore.relayPortFlow.collectAsState()
+    val savedRelayToken by sessionCoordinator.trustStore.relayTokenFlow.collectAsState()
 
     var manualIp by remember { mutableStateOf("") }
     var manualPort by remember { mutableStateOf("52443") }
+    var relayHostInput by remember { mutableStateOf(savedRelayHost) }
+    var relayPortInput by remember { mutableStateOf(savedRelayPort.toString()) }
+    var relayTokenInput by remember { mutableStateOf(savedRelayToken) }
+
+    LaunchedEffect(savedRelayHost) { relayHostInput = savedRelayHost }
+    LaunchedEffect(savedRelayPort) { relayPortInput = savedRelayPort.toString() }
+    LaunchedEffect(savedRelayToken) { relayTokenInput = savedRelayToken }
 
     Column(
         modifier = Modifier
@@ -236,6 +248,78 @@ fun ControllerDashboardScreen(sessionCoordinator: ControllerSessionCoordinator) 
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Connect / Target IP")
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFEDE7F6))
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Connect via Relay (Internet Mode)",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 16.sp
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Connect over cellular or separate networks using your Relay Host and Room Token.",
+                        fontSize = 12.sp,
+                        color = Color.Gray
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = relayHostInput,
+                            onValueChange = { relayHostInput = it },
+                            label = { Text("Relay Host") },
+                            placeholder = { Text("api.streamhive.fun") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = relayPortInput,
+                            onValueChange = { relayPortInput = it },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            modifier = Modifier.width(96.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = relayTokenInput,
+                        onValueChange = { relayTokenInput = it },
+                        label = { Text("Room Token (32-hex)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = {
+                            val port = relayPortInput.toIntOrNull() ?: TrustStore.DEFAULT_RELAY_PORT
+                            if (isPaired) {
+                                sessionCoordinator.connectViaRelay(
+                                    host = relayHostInput,
+                                    port = port,
+                                    token = relayTokenInput
+                                )
+                            } else {
+                                sessionCoordinator.startRelayPairing(
+                                    host = relayHostInput,
+                                    port = port,
+                                    token = relayTokenInput
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (isPaired) "Connect via Relay" else "Pair via Relay")
                     }
                 }
             }
