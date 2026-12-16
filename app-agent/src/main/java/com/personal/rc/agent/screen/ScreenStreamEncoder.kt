@@ -9,8 +9,6 @@ import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Surface
@@ -39,8 +37,7 @@ class ScreenStreamEncoder(
     private val scope: CoroutineScope,
     private val maxFps: Int = 10,
     private val bitrateBps: Int = 320_000,
-    private val scale: Float = 0.32f,
-    private val onProjectionStopped: () -> Unit = {}
+    private val scale: Float = 0.32f
 ) {
     companion object {
         private const val TAG = "ScreenStreamEncoder"
@@ -59,7 +56,6 @@ class ScreenStreamEncoder(
     private var syncFrameJob: Job? = null
     private var cachedCodecConfigPayload: ByteArray? = null
     private var lastConfig: ScreenConfig? = null
-    private var projectionCallback: MediaProjection.Callback? = null
 
     fun currentSinkRef(): EncodedFrameSink = currentSink
 
@@ -114,56 +110,32 @@ class ScreenStreamEncoder(
             val safeFps = maxFps.coerceIn(1, 60)
             val safeBitrate = bitrateBps.coerceIn(100_000, 20_000_000)
 
+            val (codec, actualWidth, actualHeight) = configureEncoderWithFallbacks(
+                targetWidth = scaledWidth,
+                targetHeight = scaledHeight,
+                fps = safeFps,
+                bitrate = safeBitrate
+            )
+            mediaCodec = codec
+
             val config = ScreenConfig(
-                width = scaledWidth,
-                height = scaledHeight,
+                width = actualWidth,
+                height = actualHeight,
                 dpi = dpi,
                 orientation = orientation
             )
             lastConfig = config
             currentSink.onConfig(config)
-            Log.i(TAG, "Sent ScreenConfig: ${scaledWidth}x${scaledHeight}, dpi=$dpi, fps=$safeFps, bitrate=$safeBitrate")
+            Log.i(TAG, "Sent ScreenConfig: ${actualWidth}x${actualHeight}, dpi=$dpi, fps=$safeFps, bitrate=$safeBitrate")
 
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, scaledWidth, scaledHeight).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, safeBitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_PREVIOUS_FRAME_AFTER_US)
-                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                }
-            }
-
-            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            mediaCodec = codec
-            try {
-                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            } catch (e: Exception) {
-                Log.w(TAG, "CBR configure failed (${e.message}), retrying with VBR...")
-                format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            }
             val surface = codec.createInputSurface()
             inputSurface = surface
             codec.start()
 
-            // Required on Android 14+ before createVirtualDisplay()
-            val callback = object : MediaProjection.Callback() {
-                override fun onStop() {
-                    Log.i(TAG, "MediaProjection stopped by system.")
-                    stop()
-                    onProjectionStopped()
-                }
-            }
-            projectionCallback = callback
-            mediaProjection.registerCallback(callback, Handler(Looper.getMainLooper()))
-
             virtualDisplay = mediaProjection.createVirtualDisplay(
                 "RC-ScreenCapture",
-                scaledWidth,
-                scaledHeight,
+                actualWidth,
+                actualHeight,
                 dpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 surface,
@@ -302,6 +274,68 @@ class ScreenStreamEncoder(
         return DisplayInfo(width = width, height = height, dpi = dpi, orientation = orientation)
     }
 
+    private data class ConfiguredCodec(
+        val codec: MediaCodec,
+        val width: Int,
+        val height: Int
+    )
+
+    private fun configureEncoderWithFallbacks(
+        targetWidth: Int,
+        targetHeight: Int,
+        fps: Int,
+        bitrate: Int
+    ): ConfiguredCodec {
+        val alignedW = (targetWidth and 15.inv()).coerceAtLeast(240)
+        val alignedH = (targetHeight and 15.inv()).coerceAtLeast(240)
+        val stdW = if (targetWidth > targetHeight) 640 else 368
+        val stdH = if (targetWidth > targetHeight) 368 else 640
+
+        data class ProfileAttempt(
+            val label: String,
+            val w: Int,
+            val h: Int,
+            val bitrateMode: Int?,
+            val includeRepeatAndNoBFrames: Boolean
+        )
+
+        val attempts = listOf(
+            ProfileAttempt("CBR_low_latency", targetWidth, targetHeight, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, true),
+            ProfileAttempt("VBR_16aligned", alignedW, alignedH, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, false),
+            ProfileAttempt("Standard_safe", stdW, stdH, null, false)
+        )
+
+        var lastError: Exception? = null
+        for (attempt in attempts) {
+            var candidate: MediaCodec? = null
+            try {
+                candidate = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, attempt.w, attempt.h).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                    if (attempt.bitrateMode != null) {
+                        setInteger(MediaFormat.KEY_BITRATE_MODE, attempt.bitrateMode)
+                    }
+                    if (attempt.includeRepeatAndNoBFrames) {
+                        setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_PREVIOUS_FRAME_AFTER_US)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                        }
+                    }
+                }
+                candidate.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                return ConfiguredCodec(candidate, attempt.w, attempt.h)
+            } catch (e: Exception) {
+                lastError = e
+                Log.w(TAG, "Encoder profile ${attempt.label} (${attempt.w}x${attempt.h}) failed: ${e.message}")
+                try { candidate?.release() } catch (_: Exception) {}
+            }
+        }
+        throw lastError ?: IllegalStateException("All H.264 encoder configurations failed")
+    }
+
     fun stop() {
         val wasRunning = isRunning.getAndSet(false)
         if (!wasRunning && mediaCodec == null && virtualDisplay == null && inputSurface == null) {
@@ -320,13 +354,6 @@ class ScreenStreamEncoder(
         }
         virtualDisplay = null
 
-        projectionCallback?.let { cb ->
-            try {
-                mediaProjection.unregisterCallback(cb)
-            } catch (_: Exception) {}
-        }
-        projectionCallback = null
-
         try {
             mediaCodec?.stop()
         } catch (_: Exception) {}
@@ -343,6 +370,6 @@ class ScreenStreamEncoder(
         cachedCodecConfigPayload = null
         lastConfig = null
         currentSink.close()
-        Log.i(TAG, "ScreenStreamEncoder stopped.")
+        Log.i(TAG, "ScreenStreamEncoder stopped (MediaProjection preserved).")
     }
 }

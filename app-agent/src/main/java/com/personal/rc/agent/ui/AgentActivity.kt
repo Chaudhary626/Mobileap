@@ -101,6 +101,7 @@ class AgentActivity : ComponentActivity() {
                         trustStore = trustStore,
                         onUnpair = {
                             trustStore.unpair()
+                            AgentForegroundService.revokeMediaProjection(this@AgentActivity)
                         },
                         onOpenAccessibilitySettings = {
                             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -176,7 +177,7 @@ fun AgentScreen(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            AgentForegroundService.setMediaProjectionPermission(result.resultCode, result.data!!)
+            AgentForegroundService.grantMediaProjection(context, result.resultCode, result.data!!)
         }
     }
 

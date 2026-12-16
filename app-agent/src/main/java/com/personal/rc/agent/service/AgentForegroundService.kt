@@ -15,7 +15,9 @@ import android.hardware.usb.UsbManager
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.personal.rc.agent.audio.MicAudioCapturer
@@ -81,6 +83,11 @@ class AgentForegroundService : Service() {
         const val CHANNEL_ID = "rc_agent_service_channel"
         const val NOTIFICATION_ID = 1001
 
+        const val ACTION_INIT_MEDIA_PROJECTION = "com.personal.rc.agent.action.INIT_MEDIA_PROJECTION"
+        const val ACTION_REVOKE_MEDIA_PROJECTION = "com.personal.rc.agent.action.REVOKE_MEDIA_PROJECTION"
+        const val EXTRA_RESULT_CODE = "extra_result_code"
+        const val EXTRA_RESULT_DATA = "extra_result_data"
+
         private val _serviceState = MutableStateFlow(AgentServiceState.STOPPED)
         val serviceState = _serviceState.asStateFlow()
 
@@ -88,12 +95,6 @@ class AgentForegroundService : Service() {
         val activeSasCode = _activeSasCode.asStateFlow()
 
         private var sasConfirmationCallback: ((Boolean) -> Unit)? = null
-
-        @Volatile
-        private var mediaProjectionResultCode: Int? = null
-
-        @Volatile
-        private var mediaProjectionData: Intent? = null
 
         private val _isScreenCaptureGranted = MutableStateFlow(false)
         val isScreenCaptureGranted = _isScreenCaptureGranted.asStateFlow()
@@ -110,16 +111,28 @@ class AgentForegroundService : Service() {
         private val _isRemoteRecordingActive = MutableStateFlow(false)
         val isRemoteRecordingActive = _isRemoteRecordingActive.asStateFlow()
 
-        fun setMediaProjectionPermission(resultCode: Int, data: Intent) {
-            mediaProjectionResultCode = resultCode
-            mediaProjectionData = Intent(data)
-            _isScreenCaptureGranted.value = true
+        fun grantMediaProjection(context: Context, resultCode: Int, data: Intent) {
+            val intent = Intent(context.applicationContext, AgentForegroundService::class.java).apply {
+                action = ACTION_INIT_MEDIA_PROJECTION
+                putExtra(EXTRA_RESULT_CODE, resultCode)
+                putExtra(EXTRA_RESULT_DATA, Intent(data))
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.applicationContext.startForegroundService(intent)
+            } else {
+                context.applicationContext.startService(intent)
+            }
         }
 
-        fun clearMediaProjectionPermission() {
-            mediaProjectionResultCode = null
-            mediaProjectionData = null
-            _isScreenCaptureGranted.value = false
+        fun revokeMediaProjection(context: Context) {
+            val intent = Intent(context.applicationContext, AgentForegroundService::class.java).apply {
+                action = ACTION_REVOKE_MEDIA_PROJECTION
+            }
+            try {
+                context.applicationContext.startService(intent)
+            } catch (_: Exception) {
+                _isScreenCaptureGranted.value = false
+            }
         }
 
         fun confirmSas(accepted: Boolean) {
@@ -142,6 +155,9 @@ class AgentForegroundService : Service() {
 
     @Volatile
     private var activeMediaProjection: MediaProjection? = null
+
+    @Volatile
+    private var activeProjectionCallback: MediaProjection.Callback? = null
 
     @Volatile
     private var activeScreenEncoder: ScreenStreamEncoder? = null
@@ -188,7 +204,86 @@ class AgentForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_INIT_MEDIA_PROJECTION -> {
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Int.MIN_VALUE)
+                val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA)
+                }
+                if (resultCode != Int.MIN_VALUE && resultData != null) {
+                    initializeLiveMediaProjection(resultCode, resultData)
+                } else {
+                    android.util.Log.w("AgentService", "Received ACTION_INIT_MEDIA_PROJECTION with missing extras.")
+                }
+            }
+            ACTION_REVOKE_MEDIA_PROJECTION -> {
+                releaseActiveMediaProjection("Revoked on explicit unpair/reset")
+            }
+        }
         return START_STICKY
+    }
+
+    private fun initializeLiveMediaProjection(resultCode: Int, data: Intent) {
+        releaseActiveMediaProjection("Replacing previous MediaProjection grant")
+        try {
+            refreshForegroundNotification("Screen capture authorized", forceMediaProjectionType = true)
+            val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val projection = manager.getMediaProjection(resultCode, Intent(data))
+            if (projection == null) {
+                android.util.Log.e("AgentService", "getMediaProjection returned null.")
+                _isScreenCaptureGranted.value = false
+                refreshForegroundNotification("Agent listening for connections...")
+                return
+            }
+
+            val callback = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    if (activeMediaProjection === projection) {
+                        android.util.Log.w("AgentService", "System revoked active MediaProjection via Callback.onStop().")
+                        activeProjectionCallback = null
+                        activeMediaProjection = null
+                        _isScreenCaptureGranted.value = false
+                        stopScreenStreaming()
+                    }
+                }
+            }
+            projection.registerCallback(callback, Handler(Looper.getMainLooper()))
+            activeProjectionCallback = callback
+            activeMediaProjection = projection
+            _isScreenCaptureGranted.value = true
+            refreshForegroundNotification("Agent listening (Screen Capture Ready)")
+            android.util.Log.i("AgentService", "Initialized and retained live MediaProjection instance.")
+        } catch (e: Exception) {
+            android.util.Log.e("AgentService", "Failed initializing MediaProjection: ${e.message}", e)
+            activeProjectionCallback = null
+            activeMediaProjection = null
+            _isScreenCaptureGranted.value = false
+            refreshForegroundNotification("Agent listening for connections...")
+        }
+    }
+
+    private fun releaseActiveMediaProjection(reason: String) {
+        stopScreenStreaming()
+        val projection = activeMediaProjection
+        val callback = activeProjectionCallback
+        activeMediaProjection = null
+        activeProjectionCallback = null
+        if (projection != null && callback != null) {
+            try {
+                projection.unregisterCallback(callback)
+            } catch (_: Exception) {}
+        }
+        if (projection != null) {
+            try {
+                projection.stop()
+            } catch (_: Exception) {}
+            android.util.Log.i("AgentService", "Released MediaProjection: $reason")
+        }
+        _isScreenCaptureGranted.value = false
+        refreshForegroundNotification("Agent listening for connections...")
     }
 
     private fun startAgent() {
@@ -394,10 +489,7 @@ class AgentForegroundService : Service() {
                                             cleanSessionClose = true
                                             _isRemoteRecordingActive.value = false
                                             stopMicCapture()
-                                            stopScreenStreaming()
-                                            try { activeMediaProjection?.stop() } catch (_: Exception) {}
-                                            activeMediaProjection = null
-                                            clearMediaProjectionPermission()
+                                            releaseActiveMediaProjection("Emergency Kill Switch Activated")
                                             closePendingRelaySocket()
                                             _relayState.value = RelayConnectionState.DISABLED
                                             trustStore.wipeAll()
@@ -575,50 +667,34 @@ class AgentForegroundService : Service() {
             return
         }
 
-        val liveSink = LiveSessionFrameSink(session, serviceScope)
-
-        val existingProjection = activeMediaProjection
-        val resultCode = mediaProjectionResultCode
-        val resultData = mediaProjectionData
-        if (existingProjection == null && (resultCode == null || resultData == null)) {
-            android.util.Log.w("AgentService", "Cannot start screen stream: MediaProjection permission not granted.")
+        val projection = activeMediaProjection
+        if (projection == null) {
+            android.util.Log.w("AgentService", "Cannot start screen stream: MediaProjection not authorized.")
+            _isScreenCaptureGranted.value = false
             return
         }
 
         try {
-            upgradeForegroundServiceForMediaProjection("Agent screen streaming active")
-            val projection = existingProjection ?: run {
-                val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                manager.getMediaProjection(resultCode!!, Intent(resultData!!)).also {
-                    activeMediaProjection = it
-                }
-            }
-
+            refreshForegroundNotification("Agent screen streaming active", forceMediaProjectionType = true)
             _vaultFailoverActive.value = false
             val encoder = ScreenStreamEncoder(
                 context = applicationContext,
                 mediaProjection = projection,
-                currentSink = liveSink,
+                currentSink = LiveSessionFrameSink(session, serviceScope),
                 scope = serviceScope,
                 maxFps = ctrl.maxFps,
                 bitrateBps = ctrl.bitrateBps,
-                scale = ctrl.scale,
-                onProjectionStopped = {
-                    activeMediaProjection = null
-                    activeScreenEncoder = null
-                    _vaultFailoverActive.value = false
-                    clearMediaProjectionPermission()
-                    startForegroundConnectedDevice("Agent listening for connections...")
-                }
+                scale = ctrl.scale
             )
             activeScreenEncoder = encoder
             encoder.start()
         } catch (e: Exception) {
-            android.util.Log.e("AgentService", "Failed starting screen stream: ${e.message}", e)
+            android.util.Log.e(
+                "AgentService",
+                "ScreenStreamEncoder / VirtualDisplay error (keeping MediaProjection alive): ${e.message}",
+                e
+            )
             stopScreenStreaming()
-            try { activeMediaProjection?.stop() } catch (_: Exception) {}
-            activeMediaProjection = null
-            clearMediaProjectionPermission()
         }
     }
 
@@ -754,10 +830,8 @@ class AgentForegroundService : Service() {
         if (now - lastGuardTriggerMs < 10_000L) return
         lastGuardTriggerMs = now
 
-        val existingProjection = activeMediaProjection
-        val resultCode = mediaProjectionResultCode
-        val resultData = mediaProjectionData
-        if (existingProjection == null && (resultCode == null || resultData == null)) {
+        val projection = activeMediaProjection
+        if (projection == null) {
             android.util.Log.d("AgentService", "Guard Mode ($reason) skipped: Screen Capture permission not granted.")
             return
         }
@@ -766,32 +840,19 @@ class AgentForegroundService : Service() {
             if (_serviceState.value == AgentServiceState.SESSION_ACTIVE || _vaultFailoverActive.value) return@launch
             val vaultSink = createVaultSink("guard") ?: return@launch
             try {
-                upgradeForegroundServiceForMediaProjection("Guard Mode encrypted VPS Vault capture")
-                val projection = existingProjection ?: run {
-                    val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                    manager.getMediaProjection(resultCode!!, Intent(resultData!!)).also {
-                        activeMediaProjection = it
-                    }
-                }
+                refreshForegroundNotification("Guard Mode encrypted VPS Vault capture", forceMediaProjectionType = true)
                 _vaultFailoverActive.value = true
                 val encoder = ScreenStreamEncoder(
                     context = applicationContext,
                     mediaProjection = projection,
                     currentSink = vaultSink,
-                    scope = serviceScope,
-                    onProjectionStopped = {
-                        activeMediaProjection = null
-                        activeScreenEncoder = null
-                        _vaultFailoverActive.value = false
-                        clearMediaProjectionPermission()
-                        startForegroundConnectedDevice("Agent listening for connections...")
-                    }
+                    scope = serviceScope
                 )
                 activeScreenEncoder = encoder
                 encoder.start()
                 android.util.Log.i("AgentService", "Guard Mode triggered ($reason) -> streaming directly to VPS Vault.")
             } catch (e: Exception) {
-                android.util.Log.w("AgentService", "Guard Mode capture start failed: ${e.message}")
+                android.util.Log.w("AgentService", "Guard Mode capture start failed (keeping MediaProjection alive): ${e.message}", e)
                 vaultSink.close()
                 _vaultFailoverActive.value = false
                 stopScreenStreaming()
@@ -843,11 +904,11 @@ class AgentForegroundService : Service() {
         refreshForegroundNotification(text)
     }
 
-    private fun refreshForegroundNotification(text: String) {
+    private fun refreshForegroundNotification(text: String, forceMediaProjectionType: Boolean = false) {
         val notification = buildNotification(text)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            if (activeMediaProjection != null || activeScreenEncoder != null) {
+            if (forceMediaProjectionType || activeMediaProjection != null || activeScreenEncoder != null) {
                 types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
@@ -889,11 +950,9 @@ class AgentForegroundService : Service() {
         unregisterGuardTriggers()
         _isRemoteRecordingActive.value = false
         stopMicCapture()
-        stopScreenStreaming()
+        releaseActiveMediaProjection("AgentForegroundService destroyed")
         closePendingRelaySocket()
         _relayState.value = RelayConnectionState.DISABLED
-        try { activeMediaProjection?.stop() } catch (_: Exception) {}
-        activeMediaProjection = null
         nsdAdvertiser.stopAdvertising()
         tcpServer.stop()
         serviceScope.cancel()
