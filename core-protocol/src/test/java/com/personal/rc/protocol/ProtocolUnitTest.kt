@@ -357,6 +357,7 @@ class ProtocolUnitTest {
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_SCREEN_FRAME)
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_SCREEN_CONTROL)
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_RECORDING_STATE)
+        MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_SCREEN, FrameConstants.TYPE_REVOKE_CAST)
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_AUDIO, FrameConstants.TYPE_AUDIO_CONTROL)
         MessageValidator.authorizeCategoryAndType(FrameConstants.CATEGORY_AUDIO, FrameConstants.TYPE_AUDIO_FRAME)
     }
@@ -566,5 +567,14 @@ class ProtocolUnitTest {
         MessageValidator.validateAudioControl(
             com.personal.rc.protocol.model.AudioControlMessage(enabled = true, sampleRateHz = 4_000)
         )
+    }
+
+    @Test
+    fun testRevokeCastMessageSerializationRoundtrip() {
+        val json = Json { ignoreUnknownKeys = true }
+        val msg: ProtocolMessage = com.personal.rc.protocol.model.RevokeCastMessage(reason = "Controller stopped cast")
+        val encoded = json.encodeToString(msg)
+        val decoded = json.decodeFromString<com.personal.rc.protocol.model.RevokeCastMessage>(encoded)
+        assertEquals("Controller stopped cast", decoded.reason)
     }
 }

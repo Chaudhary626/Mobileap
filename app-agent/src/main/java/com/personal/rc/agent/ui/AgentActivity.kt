@@ -14,6 +14,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -323,15 +325,36 @@ fun AgentScreen(
                 )
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = if (isScreenCaptureGranted) {
-                            "Screen Capture: Permission Granted"
-                        } else {
-                            "Screen Capture: Permission Not Granted"
-                        },
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 16.sp
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (isScreenCaptureGranted) {
+                                "Screen Capture: Permission Granted"
+                            } else {
+                                "Screen Capture: Permission Not Granted"
+                            },
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 16.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (isScreenCaptureGranted) {
+                            Surface(
+                                color = Color(0xFF2E7D32),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text(
+                                    text = "ACTIVE",
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = if (isScreenCaptureGranted) {
@@ -342,17 +365,24 @@ fun AgentScreen(
                         fontSize = 13.sp
                     )
                     Spacer(modifier = Modifier.height(12.dp))
-                    Button(
-                        onClick = requestScreenCapture,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            if (isScreenCaptureGranted) {
-                                "Re-grant Screen Capture Permission"
-                            } else {
-                                "Grant Screen Capture Permission"
-                            }
-                        )
+                    if (isScreenCaptureGranted) {
+                        OutlinedButton(
+                            onClick = { AgentForegroundService.revokeMediaProjection(context) },
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error
+                            ),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Kill / Revoke Cast")
+                        }
+                    } else {
+                        Button(
+                            onClick = requestScreenCapture,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Grant / Regenerate Cast")
+                        }
                     }
                 }
             }

@@ -55,6 +55,7 @@ object FrameConstants {
     const val TYPE_SCREEN_FRAME: Byte = 0x02
     const val TYPE_SCREEN_CONTROL: Byte = 0x03
     const val TYPE_RECORDING_STATE: Byte = 0x04
+    const val TYPE_REVOKE_CAST: Byte = 0x05
 
     const val TYPE_AUDIO_CONTROL: Byte = 0x01
     const val TYPE_AUDIO_FRAME: Byte = 0x02

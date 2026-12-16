@@ -30,6 +30,7 @@ class ControllerSessionManager private constructor(context: Context) {
     fun startAudioRecording() = coordinator.startAudioRecording()
     fun stopAudioRecording() = coordinator.stopAudioRecording()
     fun reconnectSavedPhone(): Boolean = coordinator.reconnectSavedPhone()
+    fun revokeRemoteCast(reason: String = "Revoked from Controller") = coordinator.revokeRemoteCast(reason)
 
     companion object {
         @Volatile

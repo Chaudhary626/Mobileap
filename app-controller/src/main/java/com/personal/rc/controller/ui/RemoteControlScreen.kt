@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -90,6 +92,7 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
     var showTextDialog by remember { mutableStateOf(false) }
     var textToSend by remember { mutableStateOf("") }
     var showKillDialog by remember { mutableStateOf(false) }
+    var showRevokeCastDialog by remember { mutableStateOf(false) }
     var showViewOnlyHint by remember { mutableStateOf(false) }
 
     LaunchedEffect(showViewOnlyHint) {
@@ -353,8 +356,10 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Surface(
@@ -422,6 +427,22 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
                     ) {
                         Text(
                             text = if (isAudioRecording) "■ M4A" else "● .m4a",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    Surface(
+                        color = Color(0xFFB71C1C),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.clickable {
+                            showRevokeCastDialog = true
+                        }
+                    ) {
+                        Text(
+                            text = "Kill Cast",
                             color = Color.White,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
@@ -561,6 +582,32 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
             },
             dismissButton = {
                 OutlinedButton(onClick = { showKillDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showRevokeCastDialog) {
+        AlertDialog(
+            onDismissRequest = { showRevokeCastDialog = false },
+            title = { Text("Kill / Revoke Remote Cast?") },
+            text = {
+                Text("This will stop the active MediaProjection permission on the Agent phone until you grant it again locally.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showRevokeCastDialog = false
+                        sessionCoordinator.revokeRemoteCast()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("Kill Cast")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showRevokeCastDialog = false }) {
                     Text("Cancel")
                 }
             }

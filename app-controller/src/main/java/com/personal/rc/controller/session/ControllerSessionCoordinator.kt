@@ -31,6 +31,7 @@ import com.personal.rc.protocol.model.ControlText
 import com.personal.rc.protocol.model.HeartbeatPong
 import com.personal.rc.protocol.model.KillRequest
 import com.personal.rc.protocol.model.RecordingStateMessage
+import com.personal.rc.protocol.model.RevokeCastMessage
 import com.personal.rc.protocol.model.ScreenConfig
 import com.personal.rc.protocol.model.ScreenStreamControl
 import com.personal.rc.protocol.model.SessionClose
@@ -363,6 +364,24 @@ class ControllerSessionCoordinator(
 
     fun requestKeyFrameRefresh() {
         sendScreenStreamControl(start = true)
+    }
+
+    fun revokeRemoteCast(reason: String = "Revoked from Controller") {
+        val session = activeSession ?: return
+        if (!session.isEstablished) return
+        _screenConfigFlow.value = null
+        _audioStatusMessageFlow.value = "Remote Cast revoked on Agent"
+        scope.launch {
+            try {
+                session.sendMessage(
+                    category = FrameConstants.CATEGORY_SCREEN,
+                    type = FrameConstants.TYPE_REVOKE_CAST,
+                    message = RevokeCastMessage(reason = reason)
+                )
+            } catch (e: Exception) {
+                android.util.Log.w("ControllerCoordinator", "Failed sending RevokeCastMessage: ${e.message}")
+            }
+        }
     }
 
     private fun launchSession(

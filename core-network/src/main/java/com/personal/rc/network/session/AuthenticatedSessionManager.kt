@@ -29,6 +29,7 @@ import com.personal.rc.protocol.model.ProtocolMessage
 import com.personal.rc.protocol.model.RecordingStateMessage
 import com.personal.rc.protocol.model.RekeyRequest
 import com.personal.rc.protocol.model.RekeyResponse
+import com.personal.rc.protocol.model.RevokeCastMessage
 import com.personal.rc.protocol.model.ScreenConfig
 import com.personal.rc.protocol.model.ScreenStreamControl
 import com.personal.rc.protocol.model.SessionClose
@@ -531,6 +532,7 @@ class AuthenticatedSessionManager(
                 FrameConstants.TYPE_SCREEN_CONFIG -> json.decodeFromString<ScreenConfig>(jsonStr)
                 FrameConstants.TYPE_SCREEN_CONTROL -> json.decodeFromString<ScreenStreamControl>(jsonStr)
                 FrameConstants.TYPE_RECORDING_STATE -> json.decodeFromString<RecordingStateMessage>(jsonStr)
+                FrameConstants.TYPE_REVOKE_CAST -> json.decodeFromString<RevokeCastMessage>(jsonStr)
                 else -> null
             }
             FrameConstants.CATEGORY_AUDIO -> when (header.type) {

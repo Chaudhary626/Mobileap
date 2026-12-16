@@ -215,6 +215,11 @@ data class RecordingStateMessage(
     val enabled: Boolean
 ) : ProtocolMessage
 
+@Serializable
+data class RevokeCastMessage(
+    val reason: String = "User requested revoke"
+) : ProtocolMessage
+
 // ---------------------- EMERGENCY / KILL SWITCH ----------------------
 
 @Serializable

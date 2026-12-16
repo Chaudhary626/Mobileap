@@ -40,6 +40,7 @@ import com.personal.rc.protocol.model.ControlSwipe
 import com.personal.rc.protocol.model.ControlTap
 import com.personal.rc.protocol.model.ControlText
 import com.personal.rc.protocol.model.RecordingStateMessage
+import com.personal.rc.protocol.model.RevokeCastMessage
 import com.personal.rc.protocol.model.ScreenStreamControl
 import com.personal.rc.protocol.model.TransportErrorMessage
 import com.personal.rc.protocol.validator.MessageValidator
@@ -220,10 +221,18 @@ class AgentForegroundService : Service() {
                 }
             }
             ACTION_REVOKE_MEDIA_PROJECTION -> {
-                releaseActiveMediaProjection("Revoked on explicit unpair/reset")
+                revokeMediaProjection("Explicitly revoked by user")
             }
         }
         return START_STICKY
+    }
+
+    /**
+     * Public method to immediately kill any active screen stream, stop & release the live
+     * MediaProjection token, reset capture state to Not Granted, and update UI flows.
+     */
+    fun revokeMediaProjection(reason: String = "Revoked by user") {
+        releaseActiveMediaProjection(reason)
     }
 
     private fun initializeLiveMediaProjection(resultCode: Int, data: Intent) {
@@ -266,6 +275,7 @@ class AgentForegroundService : Service() {
     }
 
     private fun releaseActiveMediaProjection(reason: String) {
+        _isRemoteRecordingActive.value = false
         stopScreenStreaming()
         val projection = activeMediaProjection
         val callback = activeProjectionCallback
@@ -509,6 +519,7 @@ class AgentForegroundService : Service() {
                                 when (header.type) {
                                     FrameConstants.TYPE_SCREEN_CONTROL -> handleScreenControl(session, payload)
                                     FrameConstants.TYPE_RECORDING_STATE -> handleRecordingState(payload)
+                                    FrameConstants.TYPE_REVOKE_CAST -> handleRevokeCast(payload)
                                 }
                             }
                             FrameConstants.CATEGORY_AUDIO -> {
@@ -764,6 +775,16 @@ class AgentForegroundService : Service() {
         refreshForegroundNotification(
             if (activeScreenEncoder != null) "Agent screen streaming active" else "Agent listening for connections..."
         )
+    }
+
+    private fun handleRevokeCast(payload: ByteArray) {
+        val reason = try {
+            json.decodeFromString<RevokeCastMessage>(String(payload, Charsets.UTF_8)).reason
+        } catch (_: Exception) {
+            "Remote Controller killed Cast"
+        }
+        android.util.Log.i("AgentService", "Received TYPE_REVOKE_CAST -> revoking MediaProjection ($reason)")
+        revokeMediaProjection("Remote Kill Cast: $reason")
     }
 
     private fun handleRecordingState(payload: ByteArray) {

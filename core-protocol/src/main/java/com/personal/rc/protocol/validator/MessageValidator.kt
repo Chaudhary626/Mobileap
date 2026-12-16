@@ -61,7 +61,8 @@ object MessageValidator {
                     FrameConstants.TYPE_SCREEN_CONFIG,
                     FrameConstants.TYPE_SCREEN_FRAME,
                     FrameConstants.TYPE_SCREEN_CONTROL,
-                    FrameConstants.TYPE_RECORDING_STATE -> {
+                    FrameConstants.TYPE_RECORDING_STATE,
+                    FrameConstants.TYPE_REVOKE_CAST -> {
                         // Allowed screen streaming & recording state types
                     }
                     else -> {
