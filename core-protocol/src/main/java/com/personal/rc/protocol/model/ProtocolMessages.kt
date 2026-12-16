@@ -205,9 +205,9 @@ data class ScreenConfig(
 @Serializable
 data class ScreenStreamControl(
     val start: Boolean,
-    val maxFps: Int = 15,
-    val bitrateBps: Int = 600_000,
-    val scale: Float = 0.4f
+    val maxFps: Int = 10,
+    val bitrateBps: Int = 320_000,
+    val scale: Float = 0.32f
 ) : ProtocolMessage
 
 @Serializable

@@ -3,6 +3,7 @@ package com.personal.rc.storage
 import android.content.Context
 import android.content.SharedPreferences
 import android.util.Base64
+import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.personal.rc.crypto.ec.Ed25519Signer
@@ -23,17 +24,21 @@ class TrustStore(
 ) {
     companion object {
         private const val PREFS_FILE = "rc_secure_trust_store"
+        private const val TAG = "TrustStore"
         private const val KEY_LOCAL_PUB = "local_ed25519_pub"
         private const val KEY_LOCAL_PRIV = "local_ed25519_priv"
         private const val KEY_PEER_PUB = "pinned_ed25519_peer_pub"
         private const val KEY_PEER_NAME = "pinned_peer_name"
+        private const val KEY_IS_PAIRED = "is_paired"
         private const val KEY_PAIRED_TIME = "paired_timestamp_ms"
         private const val KEY_RELAY_HOST = "relay_host"
         private const val KEY_RELAY_PORT = "relay_port"
         private const val KEY_RELAY_TOKEN = "relay_token"
         private const val KEY_RELAY_ENABLED = "relay_enabled"
         private const val KEY_GUARD_MODE_ENABLED = "guard_mode_enabled"
+        private const val KEY_AUTO_CONNECT = "auto_connect_enabled"
         const val DEFAULT_RELAY_PORT = 52443
+        private val HEX_TOKEN_REGEX = Regex("^[0-9a-fA-F]{32}$")
 
         private val _isPairedFlow = MutableStateFlow(false)
         val isPairedFlow: StateFlow<Boolean> = _isPairedFlow.asStateFlow()
@@ -55,6 +60,9 @@ class TrustStore(
 
         private val _guardModeEnabledFlow = MutableStateFlow(false)
         val guardModeEnabledFlow: StateFlow<Boolean> = _guardModeEnabledFlow.asStateFlow()
+
+        private val _autoConnectEnabledFlow = MutableStateFlow(false)
+        val autoConnectEnabledFlow: StateFlow<Boolean> = _autoConnectEnabledFlow.asStateFlow()
     }
 
     val isPairedFlow: StateFlow<Boolean> get() = Companion.isPairedFlow
@@ -64,6 +72,7 @@ class TrustStore(
     val relayTokenFlow: StateFlow<String> get() = Companion.relayTokenFlow
     val relayEnabledFlow: StateFlow<Boolean> get() = Companion.relayEnabledFlow
     val guardModeEnabledFlow: StateFlow<Boolean> get() = Companion.guardModeEnabledFlow
+    val autoConnectEnabledFlow: StateFlow<Boolean> get() = Companion.autoConnectEnabledFlow
 
     private val sharedPreferences: SharedPreferences by lazy {
         val masterKey = MasterKey.Builder(context, AndroidKeyStoreManager.MASTER_KEY_ALIAS)
@@ -93,7 +102,10 @@ class TrustStore(
             _relayTokenFlow.value = getRelayToken()
             _relayEnabledFlow.value = isRelayEnabled()
             _guardModeEnabledFlow.value = isGuardModeEnabled()
-        } catch (_: Exception) {}
+            _autoConnectEnabledFlow.value = isAutoConnectEnabled()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed syncing TrustStore flows: ${e.message}", e)
+        }
     }
 
     /**
@@ -116,7 +128,7 @@ class TrustStore(
         sharedPreferences.edit()
             .putString(KEY_LOCAL_PUB, Base64.encodeToString(keyPair.publicKey, Base64.NO_WRAP))
             .putString(KEY_LOCAL_PRIV, Base64.encodeToString(keyPair.privateKey, Base64.NO_WRAP))
-            .apply()
+            .commit()
     }
 
     @Synchronized
@@ -134,8 +146,9 @@ class TrustStore(
         sharedPreferences.edit()
             .putString(KEY_PEER_PUB, Base64.encodeToString(peerPublicKey, Base64.NO_WRAP))
             .putString(KEY_PEER_NAME, peerName)
+            .putBoolean(KEY_IS_PAIRED, true)
             .putLong(KEY_PAIRED_TIME, System.currentTimeMillis())
-            .apply()
+            .commit()
         _isPairedFlow.value = true
         _pinnedPeerNameFlow.value = peerName
     }
@@ -187,13 +200,29 @@ class TrustStore(
     }
 
     @Synchronized
+    fun getLastRelayHost(): String = getRelayHost()
+
+    @Synchronized
+    fun getLastRelayPort(): Int = getRelayPort()
+
+    @Synchronized
+    fun getLastRoomToken(): String = getRelayToken()
+
+    @Synchronized
+    fun hasSavedRelayTarget(): Boolean {
+        return isPaired() &&
+            getRelayHost().isNotBlank() &&
+            HEX_TOKEN_REGEX.matches(getRelayToken().trim())
+    }
+
+    @Synchronized
     fun generateNewRelayToken(): String {
         val bytes = ByteArray(16)
         SecureRandom().nextBytes(bytes)
         val hex = bytes.joinToString("") { "%02x".format(it) }
         sharedPreferences.edit()
             .putString(KEY_RELAY_TOKEN, hex)
-            .apply()
+            .commit()
         _relayTokenFlow.value = hex
         return hex
     }
@@ -220,7 +249,7 @@ class TrustStore(
         if (enabled != null) {
             editor.putBoolean(KEY_RELAY_ENABLED, enabled)
         }
-        editor.apply()
+        editor.commit()
 
         _relayHostFlow.value = cleanHost
         _relayPortFlow.value = cleanPort
@@ -234,7 +263,7 @@ class TrustStore(
     fun setRelayEnabled(enabled: Boolean) {
         sharedPreferences.edit()
             .putBoolean(KEY_RELAY_ENABLED, enabled)
-            .apply()
+            .commit()
         _relayEnabledFlow.value = enabled
     }
 
@@ -247,8 +276,21 @@ class TrustStore(
     fun setGuardModeEnabled(enabled: Boolean) {
         sharedPreferences.edit()
             .putBoolean(KEY_GUARD_MODE_ENABLED, enabled)
-            .apply()
+            .commit()
         _guardModeEnabledFlow.value = enabled
+    }
+
+    @Synchronized
+    fun isAutoConnectEnabled(): Boolean {
+        return sharedPreferences.getBoolean(KEY_AUTO_CONNECT, false)
+    }
+
+    @Synchronized
+    fun setAutoConnectEnabled(enabled: Boolean) {
+        sharedPreferences.edit()
+            .putBoolean(KEY_AUTO_CONNECT, enabled)
+            .commit()
+        _autoConnectEnabledFlow.value = enabled
     }
 
     @Synchronized
@@ -256,8 +298,9 @@ class TrustStore(
         sharedPreferences.edit()
             .remove(KEY_PEER_PUB)
             .remove(KEY_PEER_NAME)
+            .putBoolean(KEY_IS_PAIRED, false)
             .remove(KEY_PAIRED_TIME)
-            .apply()
+            .commit()
         _isPairedFlow.value = false
         _pinnedPeerNameFlow.value = null
     }
@@ -267,7 +310,7 @@ class TrustStore(
      */
     @Synchronized
     fun wipeAll() {
-        sharedPreferences.edit().clear().apply()
+        sharedPreferences.edit().clear().commit()
         keyStoreManager.wipeAllAppKeys()
         _isPairedFlow.value = false
         _pinnedPeerNameFlow.value = null
@@ -276,5 +319,6 @@ class TrustStore(
         _relayTokenFlow.value = ""
         _relayEnabledFlow.value = false
         _guardModeEnabledFlow.value = false
+        _autoConnectEnabledFlow.value = false
     }
 }

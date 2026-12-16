@@ -3,6 +3,7 @@ package com.personal.rc.controller.session
 import android.content.Context
 import android.util.Base64
 import com.personal.rc.controller.audio.PcmStreamPlayer
+import com.personal.rc.controller.recording.M4aAudioRecorder
 import com.personal.rc.controller.recording.Mp4StreamRecorder
 import com.personal.rc.controller.service.ControllerForegroundService
 import com.personal.rc.controller.video.H264SurfaceDecoder
@@ -33,6 +34,7 @@ import com.personal.rc.protocol.model.RecordingStateMessage
 import com.personal.rc.protocol.model.ScreenConfig
 import com.personal.rc.protocol.model.ScreenStreamControl
 import com.personal.rc.protocol.model.SessionClose
+import com.personal.rc.protocol.model.TransportErrorMessage
 import com.personal.rc.protocol.validator.MessageValidator
 import com.personal.rc.storage.TrustStore
 import kotlinx.coroutines.CoroutineScope
@@ -122,6 +124,15 @@ class ControllerSessionCoordinator(
     private val _lastRecordingBannerFlow = MutableStateFlow<String?>(null)
     val lastRecordingBannerFlow: StateFlow<String?> = _lastRecordingBannerFlow.asStateFlow()
 
+    private val _isAudioRecordingFlow = MutableStateFlow(false)
+    val isAudioRecordingFlow: StateFlow<Boolean> = _isAudioRecordingFlow.asStateFlow()
+
+    private val _audioRecordingDurationSecFlow = MutableStateFlow(0L)
+    val audioRecordingDurationSecFlow: StateFlow<Long> = _audioRecordingDurationSecFlow.asStateFlow()
+
+    private val _audioStatusMessageFlow = MutableStateFlow<String?>(null)
+    val audioStatusMessageFlow: StateFlow<String?> = _audioStatusMessageFlow.asStateFlow()
+
     @Volatile
     private var activeSession: AuthenticatedSessionManager? = null
     private var sasConfirmationCallback: ((Boolean) -> Unit)? = null
@@ -129,8 +140,10 @@ class ControllerSessionCoordinator(
 
     private val recorderLock = Any()
     private var activeRecorder: Mp4StreamRecorder? = null
+    private var activeM4aRecorder: M4aAudioRecorder? = null
     private var latestCodecConfigPacket: ByteArray? = null
     private var recordingTimerJob: Job? = null
+    private var audioRecordingTimerJob: Job? = null
 
     @Volatile
     private var lastConnectionLabel: String? = null
@@ -336,6 +349,22 @@ class ControllerSessionCoordinator(
         }
     }
 
+    fun reconnectSavedPhone(): Boolean {
+        val host = trustStore.getLastRelayHost()
+        val port = trustStore.getLastRelayPort()
+        val token = trustStore.getLastRoomToken()
+        if (!trustStore.isPaired() || host.isBlank() || !RelayClientConnector.isValidToken(token)) {
+            _connectionError.value = "No saved paired phone & relay config found"
+            return false
+        }
+        connectViaRelay(host = host, port = port, token = token)
+        return true
+    }
+
+    fun requestKeyFrameRefresh() {
+        sendScreenStreamControl(start = true)
+    }
+
     private fun launchSession(
         connectionLabel: String,
         socketProvider: suspend () -> Socket
@@ -374,9 +403,12 @@ class ControllerSessionCoordinator(
                 _controllerState.value = ControllerState.SESSION_CONNECTED
                 android.util.Log.i("ControllerCoordinator", "Session ESTABLISHED ($connectionLabel). Starting heartbeat, video, and reader loops.")
 
-                // If background recording is enabled across a reconnect, prepare a fresh MP4 segment
+                // If background recording is enabled across a reconnect, prepare fresh segments
                 if (_isRecordingFlow.value) {
                     ensureRecorderSegmentOpen()
+                }
+                if (_isAudioRecordingFlow.value) {
+                    ensureM4aSegmentOpen()
                 }
 
                 // Forward incoming raw video frames
@@ -395,11 +427,12 @@ class ControllerSessionCoordinator(
                             pcmPlayer.enqueue(audioFrame.pcmBytes)
                         }
                         writeAudioToRecorderIfActive(audioFrame)
+                        writeAudioToM4aRecorderIfActive(audioFrame)
                         _incomingAudioFrames.tryEmit(audioFrame)
                     }
                 }
 
-                // Request screen streaming (and restore mic listen if active before reconnect)
+                // Request screen streaming (and restore mic capture if active before reconnect)
                 try {
                     activeSessionMgr.sendMessage(
                         category = FrameConstants.CATEGORY_SCREEN,
@@ -415,10 +448,15 @@ class ControllerSessionCoordinator(
                     }
                     if (_isAudioListeningFlow.value) {
                         pcmPlayer.start(PcmStreamPlayer.DEFAULT_SAMPLE_RATE_HZ)
+                    }
+                    if (_isAudioListeningFlow.value || _isAudioRecordingFlow.value) {
                         activeSessionMgr.sendMessage(
                             category = FrameConstants.CATEGORY_AUDIO,
                             type = FrameConstants.TYPE_AUDIO_CONTROL,
-                            message = AudioControlMessage(enabled = true)
+                            message = AudioControlMessage(
+                                enabled = true,
+                                sampleRateHz = PcmStreamPlayer.DEFAULT_SAMPLE_RATE_HZ
+                            )
                         )
                     }
                 } catch (e: Exception) {
@@ -503,7 +541,28 @@ class ControllerSessionCoordinator(
                             break
                         }
                         FrameConstants.CATEGORY_AUTH -> {
-                            android.util.Log.d("ControllerCoordinator", "Received Auth frame type=${header.type}")
+                            if (header.type == FrameConstants.TYPE_TRANSPORT_ERROR) {
+                                try {
+                                    val err = json.decodeFromString<TransportErrorMessage>(String(payload, Charsets.UTF_8))
+                                    android.util.Log.w("ControllerCoordinator", "Agent reported error (${err.errorCode}): ${err.description}")
+                                    _audioStatusMessageFlow.value = err.description
+                                    _lastRecordingBannerFlow.value = err.description
+                                    if (err.description.contains("RECORD_AUDIO", ignoreCase = true) ||
+                                        err.description.contains("microphone", ignoreCase = true) ||
+                                        err.description.contains("AudioRecord", ignoreCase = true)
+                                    ) {
+                                        _isAudioListeningFlow.value = false
+                                        pcmPlayer.stop()
+                                        if (_isAudioRecordingFlow.value) {
+                                            stopAudioRecording()
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    android.util.Log.w("ControllerCoordinator", "Malformed TransportErrorMessage: ${e.message}")
+                                }
+                            } else {
+                                android.util.Log.d("ControllerCoordinator", "Received Auth frame type=${header.type}")
+                            }
                         }
                         else -> {
                             android.util.Log.w("ControllerCoordinator", "Received unhandled category=${header.category}, type=${header.type}")
@@ -527,6 +586,7 @@ class ControllerSessionCoordinator(
                 }
                 _isControlEnabledFlow.value = true
                 finalizeCurrentRecordingSegment()
+                finalizeCurrentM4aSegment()
                 _screenConfigFlow.value = null
                 session?.close("Session teardown")
                 activeSession = null
@@ -538,9 +598,9 @@ class ControllerSessionCoordinator(
 
     fun sendScreenStreamControl(
         start: Boolean,
-        maxFps: Int = 15,
-        bitrateBps: Int = 600_000,
-        scale: Float = 0.4f
+        maxFps: Int = 10,
+        bitrateBps: Int = 320_000,
+        scale: Float = 0.32f
     ) {
         val session = activeSession ?: return
         if (!session.isEstablished) return
@@ -591,6 +651,7 @@ class ControllerSessionCoordinator(
         }
 
         val session = activeSession
+        val shouldAgentStreamAudio = enabled || _isAudioRecordingFlow.value
         if (session != null && session.isEstablished) {
             scope.launch {
                 try {
@@ -598,7 +659,7 @@ class ControllerSessionCoordinator(
                         category = FrameConstants.CATEGORY_AUDIO,
                         type = FrameConstants.TYPE_AUDIO_CONTROL,
                         message = AudioControlMessage(
-                            enabled = enabled,
+                            enabled = shouldAgentStreamAudio,
                             sampleRateHz = PcmStreamPlayer.DEFAULT_SAMPLE_RATE_HZ
                         )
                     )
@@ -768,6 +829,9 @@ class ControllerSessionCoordinator(
         if (_isRecordingFlow.value) {
             stopRecording()
         }
+        if (_isAudioRecordingFlow.value) {
+            stopAudioRecording()
+        }
         val sessionToClose = activeSession
         activeSession = null
         sessionJob?.cancel()
@@ -841,21 +905,93 @@ class ControllerSessionCoordinator(
         _lastRecordingBannerFlow.value = null
     }
 
+    fun startAudioRecording() {
+        if (_isAudioRecordingFlow.value) return
+        _isAudioRecordingFlow.value = true
+        _audioRecordingDurationSecFlow.value = 0L
+        _audioStatusMessageFlow.value = null
+        ensureM4aSegmentOpen()
+        ControllerForegroundService.ensureRunning(context)
+
+        audioRecordingTimerJob?.cancel()
+        audioRecordingTimerJob = scope.launch {
+            while (isActive && _isAudioRecordingFlow.value) {
+                delay(1_000L)
+                if (_isAudioRecordingFlow.value) {
+                    _audioRecordingDurationSecFlow.value += 1L
+                }
+            }
+        }
+
+        val session = activeSession
+        if (session != null && session.isEstablished) {
+            scope.launch {
+                try {
+                    session.sendMessage(
+                        category = FrameConstants.CATEGORY_AUDIO,
+                        type = FrameConstants.TYPE_AUDIO_CONTROL,
+                        message = AudioControlMessage(
+                            enabled = true,
+                            sampleRateHz = PcmStreamPlayer.DEFAULT_SAMPLE_RATE_HZ
+                        )
+                    )
+                } catch (e: Exception) {
+                    android.util.Log.w("ControllerCoordinator", "Failed starting Agent mic for M4A recording: ${e.message}")
+                }
+            }
+        }
+    }
+
+    fun stopAudioRecording() {
+        if (!_isAudioRecordingFlow.value) return
+        _isAudioRecordingFlow.value = false
+        audioRecordingTimerJob?.cancel()
+        audioRecordingTimerJob = null
+        finalizeCurrentM4aSegment()
+
+        if (!_isAudioListeningFlow.value) {
+            val session = activeSession
+            if (session != null && session.isEstablished) {
+                scope.launch {
+                    try {
+                        session.sendMessage(
+                            category = FrameConstants.CATEGORY_AUDIO,
+                            type = FrameConstants.TYPE_AUDIO_CONTROL,
+                            message = AudioControlMessage(
+                                enabled = false,
+                                sampleRateHz = PcmStreamPlayer.DEFAULT_SAMPLE_RATE_HZ
+                            )
+                        )
+                    } catch (e: Exception) {
+                        android.util.Log.w("ControllerCoordinator", "Failed stopping Agent mic after M4A stop: ${e.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    fun clearAudioStatusMessage() {
+        _audioStatusMessageFlow.value = null
+    }
+
     fun onNetworkLost() {
         finalizeCurrentRecordingSegment()
+        finalizeCurrentM4aSegment()
         activeSession?.close("Connectivity lost")
     }
 
     fun onNetworkRestored() {
         scope.launch {
-            if (_isRecordingFlow.value && !manualDisconnectRequested &&
+            val recordingWanted = _isRecordingFlow.value || _isAudioRecordingFlow.value
+            if (recordingWanted && !manualDisconnectRequested &&
                 _controllerState.value == ControllerState.DISCONNECTED
             ) {
                 val label = lastConnectionLabel
                 val provider = lastSocketProvider
                 if (label != null && provider != null) {
                     delay(500L)
-                    if (_isRecordingFlow.value && !manualDisconnectRequested &&
+                    if ((_isRecordingFlow.value || _isAudioRecordingFlow.value) &&
+                        !manualDisconnectRequested &&
                         _controllerState.value == ControllerState.DISCONNECTED
                     ) {
                         android.util.Log.i("ControllerCoordinator", "Auto-reconnecting background recording session via $label...")
@@ -992,7 +1128,7 @@ class ControllerSessionCoordinator(
                 width = cfg?.width ?: 432,
                 height = cfg?.height ?: 960,
                 displayNamePrefix = "RC",
-                expectAudio = _isAudioListeningFlow.value,
+                expectAudio = _isAudioListeningFlow.value || _isAudioRecordingFlow.value,
                 audioSampleRateHz = PcmStreamPlayer.DEFAULT_SAMPLE_RATE_HZ
             )
             latestCodecConfigPacket?.let { configPacket ->
@@ -1033,5 +1169,33 @@ class ControllerSessionCoordinator(
         if (!_isRecordingFlow.value) return
         val recorder = synchronized(recorderLock) { activeRecorder } ?: return
         recorder.writeAudioPcm(audioFrame.timestampUs, audioFrame.pcmBytes)
+    }
+
+    private fun ensureM4aSegmentOpen() {
+        synchronized(recorderLock) {
+            if (activeM4aRecorder != null) return
+            activeM4aRecorder = M4aAudioRecorder(
+                context = context,
+                sampleRateHz = PcmStreamPlayer.DEFAULT_SAMPLE_RATE_HZ
+            )
+        }
+    }
+
+    private fun finalizeCurrentM4aSegment() {
+        val m4aRecorder = synchronized(recorderLock) {
+            activeM4aRecorder.also { activeM4aRecorder = null }
+        } ?: return
+        val saved = m4aRecorder.stopAndSave()
+        if (saved != null) {
+            val banner = "Saved ${saved.fileName} to Music/RemoteControl/"
+            _audioStatusMessageFlow.value = banner
+            _lastRecordingBannerFlow.value = banner
+        }
+    }
+
+    private fun writeAudioToM4aRecorderIfActive(audioFrame: AudioFrameMessage) {
+        if (!_isAudioRecordingFlow.value) return
+        val m4aRecorder = synchronized(recorderLock) { activeM4aRecorder } ?: return
+        m4aRecorder.writePcm(audioFrame.timestampUs, audioFrame.pcmBytes)
     }
 }

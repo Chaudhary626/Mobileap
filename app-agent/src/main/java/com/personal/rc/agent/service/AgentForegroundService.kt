@@ -39,6 +39,7 @@ import com.personal.rc.protocol.model.ControlTap
 import com.personal.rc.protocol.model.ControlText
 import com.personal.rc.protocol.model.RecordingStateMessage
 import com.personal.rc.protocol.model.ScreenStreamControl
+import com.personal.rc.protocol.model.TransportErrorMessage
 import com.personal.rc.protocol.validator.MessageValidator
 import com.personal.rc.storage.TrustStore
 import com.personal.rc.storage.audit.SecurityAuditLogger
@@ -184,6 +185,10 @@ class AgentForegroundService : Service() {
         startForegroundConnectedDevice("Agent listening for connections...")
         registerGuardTriggers()
         startAgent()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        return START_STICKY
     }
 
     private fun startAgent() {
@@ -555,15 +560,22 @@ class AgentForegroundService : Service() {
             return
         }
 
-        val liveSink = LiveSessionFrameSink(session)
         val runningEncoder = activeScreenEncoder
         if (runningEncoder != null) {
+            val existingSink = runningEncoder.currentSinkRef()
+            if (existingSink is LiveSessionFrameSink && existingSink.session === session) {
+                android.util.Log.d("AgentService", "ScreenStreamEncoder already bound to active session -> triggering IDR keyframe refresh.")
+                runningEncoder.requestKeyFrame()
+                return
+            }
             android.util.Log.i("AgentService", "Reusing active ScreenStreamEncoder -> swapping to LiveSessionFrameSink.")
             _vaultFailoverActive.value = false
             upgradeForegroundServiceForMediaProjection("Agent screen streaming active")
-            runningEncoder.switchSink(liveSink)
+            runningEncoder.switchSink(LiveSessionFrameSink(session, serviceScope))
             return
         }
+
+        val liveSink = LiveSessionFrameSink(session, serviceScope)
 
         val existingProjection = activeMediaProjection
         val resultCode = mediaProjectionResultCode
@@ -629,7 +641,9 @@ class AgentForegroundService : Service() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            android.util.Log.w("AgentService", "Ignoring AudioControl(enabled=true): RECORD_AUDIO not granted.")
+            val errMsg = "RECORD_AUDIO permission not granted on Agent phone"
+            android.util.Log.w("AgentService", "Ignoring AudioControl(enabled=true): $errMsg")
+            sendTransportError(session, errMsg)
             return
         }
 
@@ -642,7 +656,28 @@ class AgentForegroundService : Service() {
         activeMicCapturer = capturer
         refreshForegroundNotification("Agent microphone audio streaming active")
         if (!capturer.start()) {
+            val errMsg = capturer.lastErrorMessage ?: "Agent microphone failed to start"
             stopMicCapture()
+            sendTransportError(session, errMsg)
+        }
+    }
+
+    private fun sendTransportError(session: AuthenticatedSessionManager, message: String) {
+        serviceScope.launch {
+            try {
+                if (session.isEstablished) {
+                    session.sendMessage(
+                        category = FrameConstants.CATEGORY_AUTH,
+                        type = FrameConstants.TYPE_TRANSPORT_ERROR,
+                        message = TransportErrorMessage(
+                            errorCode = FrameConstants.ERR_CODE_INVALID_STATE,
+                            description = message
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("AgentService", "Failed sending TransportErrorMessage: ${e.message}")
+            }
         }
     }
 

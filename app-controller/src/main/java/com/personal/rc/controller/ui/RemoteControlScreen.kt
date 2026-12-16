@@ -3,6 +3,7 @@ package com.personal.rc.controller.ui
 import android.view.KeyEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -55,6 +56,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
@@ -73,10 +75,14 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
     val screenConfig by sessionCoordinator.screenConfigFlow.collectAsState()
     val isRecording by sessionCoordinator.isRecordingFlow.collectAsState()
     val recordingDurationSec by sessionCoordinator.recordingDurationSecFlow.collectAsState()
+    val isAudioRecording by sessionCoordinator.isAudioRecordingFlow.collectAsState()
+    val audioRecordingDurationSec by sessionCoordinator.audioRecordingDurationSecFlow.collectAsState()
+    val audioStatusMessage by sessionCoordinator.audioStatusMessageFlow.collectAsState()
     val vaultSyncStatus by sessionCoordinator.vaultSyncStatusFlow.collectAsState()
     val isControlEnabled by sessionCoordinator.isControlEnabledFlow.collectAsState()
     val isAudioListening by sessionCoordinator.isAudioListeningFlow.collectAsState()
     val currentControlEnabled by rememberUpdatedState(isControlEnabled)
+    val context = LocalContext.current
     val decoder = remember { H264SurfaceDecoder() }
     val scope = rememberCoroutineScope()
 
@@ -93,7 +99,17 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
         }
     }
 
+    LaunchedEffect(audioStatusMessage) {
+        val msg = audioStatusMessage ?: return@LaunchedEffect
+        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        kotlinx.coroutines.delay(4_000L)
+        sessionCoordinator.clearAudioStatusMessage()
+    }
+
     LaunchedEffect(decoder) {
+        decoder.onKeyFrameNeeded = {
+            sessionCoordinator.requestKeyFrameRefresh()
+        }
         sessionCoordinator.incomingVideoFrames.collect { frameBytes ->
             decoder.feedFrame(frameBytes)
         }
@@ -262,34 +278,60 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
                 }
             }
 
-            if (isRecording) {
-                Surface(
-                    color = Color(0xCCD32F2F),
-                    shape = RoundedCornerShape(16.dp),
+            if (isRecording || isAudioRecording) {
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(12.dp)
                 ) {
-                    Text(
-                        text = "● REC ${ControllerForegroundService.formatDuration(recordingDurationSec)}",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
+                    if (isRecording) {
+                        Surface(
+                            color = Color(0xCCD32F2F),
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Text(
+                                text = "● REC ${ControllerForegroundService.formatDuration(recordingDurationSec)}",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    if (isAudioRecording) {
+                        Surface(
+                            color = Color(0xCC6A1B9A),
+                            shape = RoundedCornerShape(16.dp)
+                        ) {
+                            Text(
+                                text = "● M4A ${ControllerForegroundService.formatDuration(audioRecordingDurationSec)}",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
                 }
             }
 
-            if (vaultSyncStatus != null) {
+            if (vaultSyncStatus != null || audioStatusMessage != null) {
                 Surface(
                     color = Color(0xCC1565C0),
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(12.dp)
+                        .clickable {
+                            if (vaultSyncStatus == null) {
+                                sessionCoordinator.clearAudioStatusMessage()
+                            }
+                        }
                 ) {
                     Text(
-                        text = vaultSyncStatus ?: "",
+                        text = vaultSyncStatus ?: audioStatusMessage ?: "",
                         color = Color.White,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
@@ -360,6 +402,26 @@ fun RemoteControlScreen(sessionCoordinator: ControllerSessionCoordinator) {
                     ) {
                         Text(
                             text = if (isRecording) "■ STOP" else "● REC",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    Surface(
+                        color = if (isAudioRecording) Color(0xFF6A1B9A) else Color(0xFF3A3A3C),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.clickable {
+                            if (isAudioRecording) {
+                                sessionCoordinator.stopAudioRecording()
+                            } else {
+                                sessionCoordinator.startAudioRecording()
+                            }
+                        }
+                    ) {
+                        Text(
+                            text = if (isAudioRecording) "■ M4A" else "● .m4a",
                             color = Color.White,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,

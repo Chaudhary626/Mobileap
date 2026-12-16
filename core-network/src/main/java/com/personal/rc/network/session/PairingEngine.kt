@@ -43,9 +43,11 @@ class AgentPairingCoordinator(
 ) {
     suspend fun executePairing(
         socket: Socket,
+        autoApproveIfPinned: Boolean = true,
         onSasGenerated: suspend (String) -> Boolean
     ): Boolean = withContext(Dispatchers.IO) {
-        if (trustStore.isPaired()) {
+        val alreadyPaired = trustStore.isPaired()
+        if (alreadyPaired && !autoApproveIfPinned) {
             Log.w("PairingEngine", "Agent: Rejecting pairing request because Agent is already paired.")
             SecurityAuditLogger.log(
                 SecurityEvent(
@@ -83,6 +85,12 @@ class AgentPairingCoordinator(
                 throw SecurityException("Invalid key or nonce lengths in PAIR_REQUEST")
             }
 
+            val isTrustedPinnedPeer = trustStore.isPeerTrusted(controllerIdPub)
+            if (alreadyPaired && !isTrustedPinnedPeer) {
+                Log.w("PairingEngine", "Agent: Rejecting pairing request from unpinned Controller key.")
+                return@withContext false
+            }
+
             // 2. Generate Agent Ephemeral & Nonce
             val eph = X25519Agreement.generateKeyPair()
             agentEphemeral = eph
@@ -115,8 +123,13 @@ class AgentPairingCoordinator(
             sendFrame(output, FrameConstants.CATEGORY_PAIRING, FrameConstants.TYPE_PAIR_RESPONSE, json.encodeToString(pairResponse).toByteArray())
             Log.d("PairingEngine", "Agent: Sent PAIR_RESPONSE, awaiting SAS confirmation from user...")
 
-            // 6. Request local physical user confirmation of SAS code
-            val userConfirmed = onSasGenerated(sasCode)
+            // 6. Auto-approve when pinned peer matches, otherwise require interactive SAS confirmation
+            val userConfirmed = if (autoApproveIfPinned && isTrustedPinnedPeer) {
+                Log.i("PairingEngine", "Agent: Auto-approving already-pinned Controller identity (skipping SAS).")
+                true
+            } else {
+                onSasGenerated(sasCode)
+            }
             Log.d("PairingEngine", "Agent: User SAS confirmation result = $userConfirmed")
             if (!userConfirmed) {
                 SecurityAuditLogger.log(
@@ -231,9 +244,11 @@ class ControllerPairingCoordinator(
 ) {
     suspend fun executePairing(
         socket: Socket,
+        autoApproveIfPinned: Boolean = true,
         onSasGenerated: suspend (String) -> Boolean
     ): Boolean = withContext(Dispatchers.IO) {
-        if (trustStore.isPaired()) {
+        val alreadyPaired = trustStore.isPaired()
+        if (alreadyPaired && !autoApproveIfPinned) {
             Log.w("PairingEngine", "Controller: Rejecting pairing attempt because Controller is already paired.")
             return@withContext false
         }
@@ -289,14 +304,25 @@ class ControllerPairingCoordinator(
                 throw SecurityException("Agent signature verification failed")
             }
 
+            val isTrustedPinnedPeer = trustStore.isPeerTrusted(agentIdPub)
+            if (alreadyPaired && !isTrustedPinnedPeer) {
+                Log.w("PairingEngine", "Controller: Rejecting pairing because Agent key does not match pinned peer.")
+                return@withContext false
+            }
+
             // 4. Compute Shared ECDH Secret & SAS Code
             val secret = X25519Agreement.calculateSharedSecret(eph.privateKey, agentEphPub)
             sharedSecret = secret
             val sasCode = NoiseHandshakeEngine.computeSasCode(secret, controllerNonce, agentNonce)
             Log.d("PairingEngine", "Controller: Computed SAS code: $sasCode")
 
-            // 5. Present SAS code to user for confirmation
-            val userConfirmed = onSasGenerated(sasCode)
+            // 5. Auto-confirm if pinned Ed25519 peer matched, otherwise prompt user for SAS confirmation
+            val userConfirmed = if (autoApproveIfPinned && isTrustedPinnedPeer) {
+                Log.i("PairingEngine", "Controller: Auto-approving already-pinned Agent identity (skipping SAS).")
+                true
+            } else {
+                onSasGenerated(sasCode)
+            }
             Log.d("PairingEngine", "Controller: User SAS confirmation result = $userConfirmed")
             if (!userConfirmed) {
                 return@withContext false

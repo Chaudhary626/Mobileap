@@ -21,9 +21,15 @@ class ControllerSessionManager private constructor(context: Context) {
 
     val isControlEnabledFlow: StateFlow<Boolean> get() = coordinator.isControlEnabledFlow
     val isAudioListeningFlow: StateFlow<Boolean> get() = coordinator.isAudioListeningFlow
+    val isAudioRecordingFlow: StateFlow<Boolean> get() = coordinator.isAudioRecordingFlow
+    val audioRecordingDurationSecFlow: StateFlow<Long> get() = coordinator.audioRecordingDurationSecFlow
+    val audioStatusMessageFlow: StateFlow<String?> get() = coordinator.audioStatusMessageFlow
 
     fun setControlEnabled(enabled: Boolean) = coordinator.setControlEnabled(enabled)
     fun setAudioListening(enabled: Boolean) = coordinator.setAudioListening(enabled)
+    fun startAudioRecording() = coordinator.startAudioRecording()
+    fun stopAudioRecording() = coordinator.stopAudioRecording()
+    fun reconnectSavedPhone(): Boolean = coordinator.reconnectSavedPhone()
 
     companion object {
         @Volatile

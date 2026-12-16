@@ -37,9 +37,9 @@ class ScreenStreamEncoder(
     private val mediaProjection: MediaProjection,
     @Volatile private var currentSink: EncodedFrameSink,
     private val scope: CoroutineScope,
-    private val maxFps: Int = 15,
-    private val bitrateBps: Int = 600_000,
-    private val scale: Float = 0.4f,
+    private val maxFps: Int = 10,
+    private val bitrateBps: Int = 320_000,
+    private val scale: Float = 0.32f,
     private val onProjectionStopped: () -> Unit = {}
 ) {
     companion object {
@@ -47,7 +47,7 @@ class ScreenStreamEncoder(
         const val FLAG_KEY_FRAME: Byte = 0x01
         const val FLAG_CODEC_CONFIG: Byte = 0x02
         const val FRAME_HEADER_SIZE_BYTES = 9 // 8-byte presentationTimeUs + 1-byte flags
-        private const val SYNC_FRAME_INTERVAL_MS = 500L
+        private const val SYNC_FRAME_INTERVAL_MS = 2_000L
         private const val REPEAT_PREVIOUS_FRAME_AFTER_US = 100_000L
     }
 
@@ -62,6 +62,25 @@ class ScreenStreamEncoder(
     private var projectionCallback: MediaProjection.Callback? = null
 
     fun currentSinkRef(): EncodedFrameSink = currentSink
+
+    fun requestKeyFrame() {
+        if (!isRunning.get()) return
+        val sink = currentSink
+        scope.launch(Dispatchers.IO) {
+            try {
+                if (sink.isActive) {
+                    lastConfig?.let { sink.onConfig(it) }
+                    cachedCodecConfigPayload?.let { sink.onCodecConfigPacket(it) }
+                }
+                mediaCodec?.setParameters(Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                })
+                Log.d(TAG, "Triggered on-demand IDR keyframe + SPS/PPS refresh")
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed requesting keyframe: ${e.message}")
+            }
+        }
+    }
 
     fun switchSink(newSink: EncodedFrameSink) {
         val oldSink = currentSink
@@ -109,7 +128,7 @@ class ScreenStreamEncoder(
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, safeBitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                 setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_PREVIOUS_FRAME_AFTER_US)
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

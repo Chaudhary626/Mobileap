@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
@@ -20,7 +21,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
 
 /**
- * Hardware-accelerated H.264 MediaCodec decoder bound to a SurfaceView's Surface.
+ * Hardware-accelerated H.264 MediaCodec decoder bound to a SurfaceView's Surface,
+ * with automatic 1500ms stall watchdog and surface-recreation keyframe recovery.
  */
 class H264SurfaceDecoder {
 
@@ -29,7 +31,9 @@ class H264SurfaceDecoder {
         const val FLAG_KEY_FRAME: Byte = 0x01
         const val FLAG_CODEC_CONFIG: Byte = 0x02
         const val FRAME_HEADER_SIZE_BYTES = 9 // 8-byte presentationTimeUs + 1-byte flags
-        private const val FRAME_GAP_THRESHOLD_US = 300_000L
+        private const val FRAME_GAP_THRESHOLD_US = 1_500_000L
+        private const val FREEZE_WATCHDOG_MS = 1_500L
+        private const val WATCHDOG_POLL_MS = 500L
     }
 
     private val codecLock = Any()
@@ -41,14 +45,51 @@ class H264SurfaceDecoder {
     private var currentConfig: ScreenConfig? = null
     private var cachedCodecConfig: ByteArray? = null
     private var drainJob: Job? = null
+    private var watchdogJob: Job? = null
     private var awaitingKeyFrame: Boolean = true
     private var lastPtsUs: Long = -1L
 
+    @Volatile
+    private var lastRenderedFrameTimeMs: Long = 0L
+
+    @Volatile
+    private var lastKeyFrameRequestTimeMs: Long = 0L
+
+    @Volatile
+    var onKeyFrameNeeded: (() -> Unit)? = null
+
+    fun msSinceLastRender(): Long {
+        val last = lastRenderedFrameTimeMs
+        return if (last == 0L) 0L else System.currentTimeMillis() - last
+    }
+
+    fun isActiveAndAttached(): Boolean {
+        return synchronized(codecLock) {
+            !isReleased.get() && currentSurface?.isValid == true && currentConfig != null
+        }
+    }
+
     fun attachSurface(surface: Surface) {
+        var shouldRequestKeyFrame = false
         synchronized<Unit>(codecLock) {
             if (isReleased.get()) return
-            currentSurface = surface
-            tryStartCodecLocked()
+            if (currentSurface !== surface || mediaCodec == null) {
+                stopCodecLocked()
+                currentSurface = surface
+                tryStartCodecLocked()
+                val codec = mediaCodec
+                val csd0 = cachedCodecConfig
+                if (codec != null && csd0 != null) {
+                    feedCodecConfigLocked(codec, csd0)
+                    shouldRequestKeyFrame = true
+                } else if (currentConfig != null) {
+                    shouldRequestKeyFrame = true
+                }
+            }
+        }
+        startWatchdogIfNeeded()
+        if (shouldRequestKeyFrame) {
+            requestKeyFrameIfAllowed()
         }
     }
 
@@ -67,6 +108,7 @@ class H264SurfaceDecoder {
             stopCodecLocked()
             tryStartCodecLocked()
         }
+        startWatchdogIfNeeded()
     }
 
     fun feedFrame(rawPacket: ByteArray) {
@@ -137,6 +179,49 @@ class H264SurfaceDecoder {
         }
     }
 
+    private fun startWatchdogIfNeeded() {
+        if (watchdogJob?.isActive == true || isReleased.get()) return
+        watchdogJob = decoderScope.launch {
+            while (isActive && !isReleased.get()) {
+                delay(WATCHDOG_POLL_MS)
+                if (isReleased.get()) break
+                if (isActiveAndAttached() && msSinceLastRender() >= FREEZE_WATCHDOG_MS) {
+                    requestKeyFrameIfAllowed()
+                }
+            }
+        }
+    }
+
+    private fun requestKeyFrameIfAllowed() {
+        val now = System.currentTimeMillis()
+        if (now - lastKeyFrameRequestTimeMs < FREEZE_WATCHDOG_MS) return
+        lastKeyFrameRequestTimeMs = now
+        Log.i(TAG, "Requesting fresh keyframe from Agent (freeze/surface recovery)")
+        onKeyFrameNeeded?.invoke()
+    }
+
+    private fun feedCodecConfigLocked(codec: MediaCodec, csd0: ByteArray) {
+        try {
+            val inputIndex = codec.dequeueInputBuffer(5_000L)
+            if (inputIndex >= 0) {
+                val inputBuffer = codec.getInputBuffer(inputIndex)
+                if (inputBuffer != null) {
+                    inputBuffer.clear()
+                    inputBuffer.put(csd0)
+                    codec.queueInputBuffer(
+                        inputIndex,
+                        0,
+                        csd0.size,
+                        0L,
+                        MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed feeding cached SPS/PPS on surface re-attach: ${e.message}")
+        }
+    }
+
     private fun tryStartCodecLocked() {
         val surface = currentSurface
         val config = currentConfig
@@ -162,6 +247,7 @@ class H264SurfaceDecoder {
             codec.start()
             awaitingKeyFrame = true
             lastPtsUs = -1L
+            lastRenderedFrameTimeMs = System.currentTimeMillis()
             mediaCodec = codec
             drainJob = decoderScope.launch {
                 drainOutputLoop(codec)
@@ -180,6 +266,7 @@ class H264SurfaceDecoder {
                 val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
                 if (outIndex >= 0) {
                     codec.releaseOutputBuffer(outIndex, true)
+                    lastRenderedFrameTimeMs = System.currentTimeMillis()
                 }
             }
         } catch (_: CancellationException) {
@@ -210,6 +297,8 @@ class H264SurfaceDecoder {
 
     fun release() {
         if (!isReleased.compareAndSet(false, true)) return
+        watchdogJob?.cancel()
+        watchdogJob = null
         synchronized(codecLock) {
             stopCodecLocked()
             currentSurface = null

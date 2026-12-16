@@ -78,11 +78,14 @@ class ControllerForegroundService : Service() {
             ACTION_STOP_RECORDING -> {
                 Log.i(TAG, "Stop Recording triggered from notification action.")
                 coordinator.stopRecording()
+                coordinator.stopAudioRecording()
             }
             ACTION_START, null -> {
                 startForegroundInternal(buildStatusText(
                     isRecording = coordinator.isRecordingFlow.value,
                     durationSec = coordinator.recordingDurationSecFlow.value,
+                    isAudioRecording = coordinator.isAudioRecordingFlow.value,
+                    audioDurationSec = coordinator.audioRecordingDurationSecFlow.value,
                     syncStatus = coordinator.vaultSyncStatusFlow.value
                 ))
             }
@@ -99,32 +102,60 @@ class ControllerForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private data class FgStatusSnapshot(
+        val isRecording: Boolean,
+        val durationSec: Long,
+        val isAudioRecording: Boolean,
+        val audioDurationSec: Long,
+        val syncStatus: String?
+    )
+
     private fun observeCoordinatorState() {
         notificationObserverJob?.cancel()
         notificationObserverJob = serviceScope.launch {
             combine(
                 coordinator.isRecordingFlow,
                 coordinator.recordingDurationSecFlow,
+                coordinator.isAudioRecordingFlow,
+                coordinator.audioRecordingDurationSecFlow,
                 coordinator.vaultSyncStatusFlow
-            ) { isRecording, durationSec, syncStatus ->
-                Triple(isRecording, durationSec, syncStatus)
-            }.collect { (isRecording, durationSec, syncStatus) ->
-                if (!isRecording && syncStatus == null) {
+            ) { isRecording, durationSec, isAudioRecording, audioDurationSec, syncStatus ->
+                FgStatusSnapshot(isRecording, durationSec, isAudioRecording, audioDurationSec, syncStatus)
+            }.collect { snap ->
+                if (!snap.isRecording && !snap.isAudioRecording && snap.syncStatus == null) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 } else {
-                    updateNotification(buildStatusText(isRecording, durationSec, syncStatus))
+                    updateNotification(
+                        buildStatusText(
+                            isRecording = snap.isRecording,
+                            durationSec = snap.durationSec,
+                            isAudioRecording = snap.isAudioRecording,
+                            audioDurationSec = snap.audioDurationSec,
+                            syncStatus = snap.syncStatus
+                        )
+                    )
                 }
             }
         }
     }
 
-    private fun buildStatusText(isRecording: Boolean, durationSec: Long, syncStatus: String?): String {
+    private fun buildStatusText(
+        isRecording: Boolean,
+        durationSec: Long,
+        isAudioRecording: Boolean,
+        audioDurationSec: Long,
+        syncStatus: String?
+    ): String {
         return when {
+            isRecording && isAudioRecording ->
+                "Recording MP4 (${formatDuration(durationSec)}) & M4A (${formatDuration(audioDurationSec)})"
             isRecording && syncStatus != null ->
                 "Recording (${formatDuration(durationSec)}) • $syncStatus"
             isRecording ->
                 "Recording remote screen • ${formatDuration(durationSec)}"
+            isAudioRecording ->
+                "Recording audio (.m4a) • ${formatDuration(audioDurationSec)}"
             syncStatus != null ->
                 syncStatus
             else ->

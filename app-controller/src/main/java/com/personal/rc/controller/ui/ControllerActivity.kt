@@ -29,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -77,6 +78,16 @@ class ControllerActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.background
                 ) {
                     val state by viewModel.sessionCoordinator.controllerState.collectAsState()
+
+                    LaunchedEffect(Unit) {
+                        val ts = viewModel.sessionCoordinator.trustStore
+                        if (ts.isPaired() && ts.isAutoConnectEnabled() && ts.hasSavedRelayTarget() &&
+                            state == ControllerState.DISCONNECTED
+                        ) {
+                            viewModel.sessionCoordinator.reconnectSavedPhone()
+                        }
+                    }
+
                     if (state == ControllerState.SESSION_CONNECTED) {
                         RemoteControlScreen(sessionCoordinator = viewModel.sessionCoordinator)
                     } else {
@@ -109,12 +120,14 @@ fun ControllerDashboardScreen(sessionCoordinator: ControllerSessionCoordinator) 
     val savedRelayHost by sessionCoordinator.trustStore.relayHostFlow.collectAsState()
     val savedRelayPort by sessionCoordinator.trustStore.relayPortFlow.collectAsState()
     val savedRelayToken by sessionCoordinator.trustStore.relayTokenFlow.collectAsState()
+    val autoConnectEnabled by sessionCoordinator.trustStore.autoConnectEnabledFlow.collectAsState()
 
     var manualIp by remember { mutableStateOf("") }
     var manualPort by remember { mutableStateOf("52443") }
     var relayHostInput by remember { mutableStateOf(savedRelayHost) }
     var relayPortInput by remember { mutableStateOf(savedRelayPort.toString()) }
     var relayTokenInput by remember { mutableStateOf(savedRelayToken) }
+    var showResetPairingDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(savedRelayHost) { relayHostInput = savedRelayHost }
     LaunchedEffect(savedRelayPort) { relayPortInput = savedRelayPort.toString() }
@@ -190,6 +203,36 @@ fun ControllerDashboardScreen(sessionCoordinator: ControllerSessionCoordinator) 
             }
 
             Spacer(modifier = Modifier.height(16.dp))
+
+            if (isPaired && savedRelayHost.isNotBlank() && savedRelayToken.isNotBlank()) {
+                Button(
+                    onClick = { sessionCoordinator.reconnectSavedPhone() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Reconnect Saved Phone ($savedRelayHost • ${savedRelayToken.take(6)}...)",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Auto-connect on app launch",
+                        fontSize = 13.sp,
+                        color = Color.DarkGray
+                    )
+                    Switch(
+                        checked = autoConnectEnabled,
+                        onCheckedChange = { sessionCoordinator.trustStore.setAutoConnectEnabled(it) }
+                    )
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+            }
 
             if (isRecording) {
                 Card(
@@ -464,14 +507,40 @@ fun ControllerDashboardScreen(sessionCoordinator: ControllerSessionCoordinator) 
 
         Column(modifier = Modifier.fillMaxWidth()) {
             if (isPaired) {
-                Button(
-                    onClick = { sessionCoordinator.unpair() },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                OutlinedButton(
+                    onClick = { showResetPairingDialog = true },
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Unpair Device")
+                    Text("Reset / Pair New Device")
                 }
             }
+        }
+
+        if (showResetPairingDialog) {
+            AlertDialog(
+                onDismissRequest = { showResetPairingDialog = false },
+                title = { Text("Reset / Pair New Device?") },
+                text = {
+                    Text("This will clear the saved Ed25519 trust pin so you can pair a different phone using the 6-digit SAS code.")
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showResetPairingDialog = false
+                            sessionCoordinator.unpair()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    ) {
+                        Text("Reset Pairing")
+                    }
+                },
+                dismissButton = {
+                    OutlinedButton(onClick = { showResetPairingDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
+            )
         }
     }
 }

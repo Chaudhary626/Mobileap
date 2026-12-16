@@ -39,11 +39,17 @@ class MicAudioCapturer(
     private var audioRecord: AudioRecord? = null
     private var captureJob: Job? = null
 
+    @Volatile
+    var lastErrorMessage: String? = null
+        private set
+
     fun start(): Boolean {
+        lastErrorMessage = null
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            Log.w(TAG, "Cannot start mic capture: RECORD_AUDIO permission not granted.")
+            lastErrorMessage = "RECORD_AUDIO permission not granted on Agent"
+            Log.w(TAG, "Cannot start mic capture: $lastErrorMessage")
             return false
         }
         if (!isRunning.compareAndSet(false, true)) return true
@@ -55,7 +61,8 @@ class MicAudioCapturer(
             AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBuf <= 0) {
-            Log.e(TAG, "Unsupported AudioRecord configuration for ${safeRate}Hz")
+            lastErrorMessage = "Unsupported AudioRecord configuration for ${safeRate}Hz"
+            Log.e(TAG, lastErrorMessage!!)
             isRunning.set(false)
             return false
         }
@@ -63,7 +70,8 @@ class MicAudioCapturer(
         val bufferSize = maxOf(minBuf * 2, FRAME_BYTES * 4)
         val recorder = createRecorder(safeRate, bufferSize)
         if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
-            Log.e(TAG, "Failed to initialize AudioRecord")
+            lastErrorMessage = "AudioRecord initialization failed (microphone busy or unavailable)"
+            Log.e(TAG, lastErrorMessage!!)
             try { recorder?.release() } catch (_: Exception) {}
             isRunning.set(false)
             return false
@@ -73,7 +81,8 @@ class MicAudioCapturer(
         try {
             recorder.startRecording()
         } catch (e: Exception) {
-            Log.e(TAG, "AudioRecord.startRecording failed: ${e.message}", e)
+            lastErrorMessage = "AudioRecord.startRecording failed: ${e.message}"
+            Log.e(TAG, lastErrorMessage!!, e)
             stop()
             return false
         }
@@ -116,8 +125,9 @@ class MicAudioCapturer(
 
     @Suppress("MissingPermission")
     private fun createRecorder(sampleRate: Int, bufferSize: Int): AudioRecord? {
+        // VOICE_RECOGNITION permits concurrent microphone capture alongside MediaProjection on Android 10+
         val sources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC
         )
         for (source in sources) {
